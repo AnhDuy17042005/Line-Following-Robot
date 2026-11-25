@@ -11,7 +11,7 @@
 #define CAL_MAGIC 0x4C494E45UL
 #define CAL_FORMAT_VERSION 1UL
 #define CAL_COMMITTED 0xA55AU
-#define CAL_DURATION_MS 20000U
+#define CAL_DURATION_MS 10000U
 #define CAL_SAMPLE_INTERVAL_MS 2U
 #define CAL_LED_INTERVAL_MS 250U
 #define CAL_PROGRESS_INTERVAL_MS 1000U
@@ -262,7 +262,7 @@ CalibrationStatus Calibration_Task(void)
     {
       status = CALIBRATION_FAILED;
       HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-      Calibration_PrintValues("FAILED: SPAN < 20");
+      Calibration_PrintValues("FAILED: SPAN < 10");
       return status;
     }
     if (!Calibration_Save() || !LineError_SetCalibration(calLow, calHigh))

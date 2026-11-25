@@ -57,7 +57,8 @@ else()
         Core/Robot/main.c
         Core/Robot/line_sensor.c
         Core/Robot/line_error.c
-        Core/Robot/pd_controller.c
+        Core/Robot/fork_navigation.c
+        Core/Robot/lyapunov.c
         Core/Robot/pi_controller.c
         Core/Robot/motor.c
     )
