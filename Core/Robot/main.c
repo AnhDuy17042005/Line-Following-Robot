@@ -11,29 +11,20 @@
 #define MOTOR_MAX_RPM 333.0f
 #define PI_F 3.14159265f
 
-/* Measure these offsets on the assembled robot before relying on the stop.
-   A positive sensor-to-tray offset means the tray is behind the line probe. */
-#define LOAD_ZONE_CENTER_MM 2000.0f
-#define LOAD_SENSOR_TO_TRAY_MM 100.0f
-#define LOAD_BRAKE_LEAD_MM 0.0f
-#define LOAD_SLOWDOWN_MM 200.0f
-#define LOAD_APPROACH_SPEED_MPS 0.10f
-
-#define END_MIN_AFTER_FORK_MM 1800.0f
-#define END_LINE_LOST_TICKS 8U
+#define LOAD_BLACK_SIGNAL_MIN 0.50f
+#define LOAD_BLACK_CONFIRM_TICKS 3U
+#define END_WHITE_CONFIRM_TICKS 5U
 #define END_WHITE_SIGNAL_MAX 0.20f
-#define END_ADVANCE_DISTANCE_MM 200.0f
-#define END_ADVANCE_SPEED_MPS 0.20f
 
-#define LINE_LOST_CONFIRM_TICKS 3U
 #define LOAD_MIN_SETTLE_MS 150U
 #define LOAD_STABLE_TICKS 10U
-#define ENCODER_STALL_MS 500U
 
+#define COLOR_INIT_RETRY_MS 1000U
 #define COLOR_SAMPLE_INTERVAL_MS 120U
 #define COLOR_CONFIRM_SAMPLES 10U
 
 #define STATUS_HEARTBEAT_MS 1000U
+#define UART_LOG_INTERVAL_MS 100U
 
 extern TIM_HandleTypeDef htim2;
 extern UART_HandleTypeDef huart3;
@@ -43,8 +34,7 @@ typedef enum
   ROBOT_STATUS_INIT,
   ROBOT_STATUS_NO_LINE,
   ROBOT_STATUS_RUNNING,
-  ROBOT_STATUS_STOPPED,
-  ROBOT_STATUS_ERROR
+  ROBOT_STATUS_STOPPED
 } RobotStatus;
 
 typedef enum
@@ -54,9 +44,7 @@ typedef enum
   READ_COLOR,
   RUN_TO_FORK,
   FORK,
-  RUN_TO_END,
-  END_ADVANCE,
-  STOP_END
+  RUN_TO_END
 } RobotPhase;
 
 typedef struct
@@ -68,29 +56,26 @@ typedef struct
   uint8_t stoppedTicks;
   uint32_t phaseStartedMs;
   uint32_t lastColorSampleMs;
-  uint32_t lastEncoderMotionMs;
-  float lastDistanceMm;
-  float loadStopDistanceMm;
-  float forkDetectedDistanceMm;
-  float endWhiteStartDistanceMm;
-  float endAdvanceTargetMm;
+  uint32_t lastColorInitMs;
+  ColorSensorSample lastColorSample;
+  bool colorSampleValid;
   uint8_t endWhiteTicks;
+  uint8_t loadBlackTicks;
   bool distanceStarted;
-  bool fault;
+  bool whitePaused;
 } RobotProcess;
 
 static volatile uint32_t controlTicks;
 static uint32_t processedTicks;
 static uint32_t lastControlMs;
 static uint32_t lastLogMs;
-static uint32_t lastHeartbeatMs;
+static uint32_t lastWarningMs;
+static bool warningReported;
 static volatile RobotStatus robotStatus;
 static uint8_t ledTicks;
 static RobotProcess process;
-static char faultMessage[128];
 static bool calibrationMode;
 static bool calibrationReported;
-static uint8_t lineLostTicks;
 
 static void Robot_Print(const char *message)
 {
@@ -108,8 +93,6 @@ static const char *Robot_PhaseName(RobotPhase phase)
     case RUN_TO_FORK: return "RUN_TO_FORK";
     case FORK: return "FORK";
     case RUN_TO_END: return "RUN_TO_END";
-    case END_ADVANCE: return "END_ADVANCE";
-    case STOP_END: return "STOP_END";
     default: return "UNKNOWN";
   }
 }
@@ -124,58 +107,20 @@ static void Robot_EnterPhase(RobotPhase phase)
   Robot_Print(message);
 }
 
-static void Robot_Fault(const char *message)
+static const char *Robot_ColorName(ColorSensorColor color)
 {
-  Motor_Stop();
-  LineLyapunov_Reset();
-  SpeedPi_Reset();
-  process.fault = true;
-  robotStatus = ROBOT_STATUS_ERROR;
-  (void)snprintf(faultMessage, sizeof(faultMessage), "%s", message);
-  Robot_Print(faultMessage);
-}
-
-static void Robot_LogHeartbeat(void)
-{
-  if (!process.fault && process.phase != STOP_LOAD &&
-      process.phase != READ_COLOR && process.phase != STOP_END)
-  {
-    return;
-  }
-
-  uint32_t nowMs = HAL_GetTick();
-  if (nowMs - lastHeartbeatMs < STATUS_HEARTBEAT_MS)
-  {
-    return;
-  }
-  lastHeartbeatMs = nowMs;
-  if (process.fault)
-  {
-    Robot_Print(faultMessage);
-    return;
-  }
-
-  const char *cargoName = process.cargoColor == COLOR_SENSOR_RED ? "RED" :
-                          process.cargoColor == COLOR_SENSOR_BLUE ? "BLUE" :
-                          "NONE";
-  char message[96];
-  (void)snprintf(message, sizeof(message),
-                 "STATE %s D=%d mm CARGO=%s COLOR=%u/%u STOP=%u/%u\r\n",
-                 Robot_PhaseName(process.phase), (int)Motor_GetDistanceMm(),
-                 cargoName, (unsigned)process.colorStreak,
-                 (unsigned)COLOR_CONFIRM_SAMPLES,
-                 (unsigned)process.stoppedTicks,
-                 (unsigned)LOAD_STABLE_TICKS);
-  Robot_Print(message);
+  return color == COLOR_SENSOR_RED ? "RED" :
+         color == COLOR_SENSOR_BLUE ? "BLUE" : "NONE";
 }
 
 static void Robot_PrintLogHeader(void)
 {
-  Robot_Print("A=T1..T5 E2=0.1mm D=mm; E3=mrad RAW/WR/W=mrad/s S/M=RPM\r\n");
-  Robot_Print("C: STATE E2 E3 RAW WR W SET_L,SET_R MEAS_L,MEAS_R (same sample)\r\n");
+  Robot_Print("           |||          TCRT5000        |||      ROBOT        |||             TCS34725\r\n");
+  Robot_Print("-----------------------------------------------------------------------------------------------------\r\n");
+  Robot_Print("        ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm) |||     R     G     B Clear Color  OK\r\n");
 }
 
-/* Bound diagnostic conversion only; never feed rounded values into control. */
+/* Chỉ giới hạn phép chuyển đổi dữ liệu chẩn đoán; không đưa giá trị làm tròn vào controller. */
 static int Robot_LogScaled(float value, float scale)
 {
   float scaled = value * scale;
@@ -186,64 +131,96 @@ static int Robot_LogScaled(float value, float scale)
   return (int)fminf(9999.0f, fmaxf(-9999.0f, scaled));
 }
 
+/* Một hàng đồng bộ, không dùng printf float hoặc chèn delay vào vòng điều khiển.
+   TCS chỉ được đọc ở READ_COLOR; các pha sau hiển thị mẫu màu đã lưu. */
 static void Robot_LogStatus(const char *state,
                             const uint16_t values[LINE_SENSOR_COUNT],
-                            float errorMeters, float leftSetRpm,
-                            float rightSetRpm, float leftRpm, float rightRpm,
-                            float yawRate)
+                            float errorMeters, bool errorValid)
 {
   uint32_t nowMs = HAL_GetTick();
-  if (nowMs - lastLogMs < 100U)
+  if (nowMs - lastLogMs < UART_LOG_INTERVAL_MS)
   {
     return;
   }
   lastLogMs = nowMs;
 
-  /* One short frame per 100 ms; every tenth valid frame carries raw ADC.
-     Control fields share one sample so a steering transient can be diagnosed.
-     Positional fields keep even the worst-case frame below 80 bytes. */
-  static uint8_t frameCount;
-  char message[80];
-  int length;
-  int distanceMm = process.distanceStarted ? (int)Motor_GetDistanceMm() : 0;
-  if (values == NULL)
+  char sensors[30];
+  if (values != NULL)
   {
-    length = snprintf(message, sizeof(message), "D=%d %s\r\n", distanceMm, state);
-  }
-  else if (++frameCount < 10U)
-  {
-    length = snprintf(message, sizeof(message),
-                      "C %s %d %d %d %d %d %d,%d %d,%d\r\n",
-                      state, Robot_LogScaled(errorMeters, 10000.0f),
-                      Robot_LogScaled(LineLyapunov_GetE3(), 1000.0f),
-                      Robot_LogScaled(LineLyapunov_GetOmegaRefRaw(), 1000.0f),
-                      Robot_LogScaled(LineLyapunov_GetOmegaRef(), 1000.0f),
-                      Robot_LogScaled(yawRate, 1000.0f),
-                      Robot_LogScaled(leftSetRpm, 1.0f),
-                      Robot_LogScaled(rightSetRpm, 1.0f),
-                      Robot_LogScaled(leftRpm, 1.0f),
-                      Robot_LogScaled(rightRpm, 1.0f));
-
+    (void)snprintf(sensors, sizeof(sensors), "%4u %4u %4u %4u %4u",
+                   (unsigned)values[0], (unsigned)values[1], (unsigned)values[2],
+                   (unsigned)values[3], (unsigned)values[4]);
   }
   else
   {
-    length = snprintf(message, sizeof(message),
-                      "A=%u,%u,%u,%u,%u E2=%d D=%d %s\r\n",
-                      (unsigned)values[0], (unsigned)values[1],
-                      (unsigned)values[2], (unsigned)values[3],
-                      (unsigned)values[4],
-                      Robot_LogScaled(errorMeters, 10000.0f), distanceMm, state);
-    frameCount = 0U;
+    (void)snprintf(sensors, sizeof(sensors), " ---  ---  ---  ---  ---");
   }
+
+  char error[16] = "---";
+  if (errorValid && isfinite(errorMeters))
+  {
+    int tenthsMm = Robot_LogScaled(errorMeters, 10000.0f);
+    int magnitude = tenthsMm < 0 ? -tenthsMm : tenthsMm;
+    (void)snprintf(error, sizeof(error), "%s%d.%d",
+                   tenthsMm < 0 ? "-" : "+", magnitude / 10, magnitude % 10);
+  }
+
+  char colors[24];
+  if (process.colorSampleValid)
+  {
+    const ColorSensorSample *sample = &process.lastColorSample;
+    (void)snprintf(colors, sizeof(colors), "%5u %5u %5u %5u",
+                   (unsigned)sample->red, (unsigned)sample->green,
+                   (unsigned)sample->blue, (unsigned)sample->clear);
+  }
+  else
+  {
+    (void)snprintf(colors, sizeof(colors), "  ---   ---   ---   ---");
+  }
+  ColorSensorColor color = process.cargoColor != COLOR_SENSOR_NONE ?
+                          process.cargoColor : process.candidateColor;
+  const char *displayState = process.whitePaused ? "WHITE_PAUSE" : state;
+  char message[112];
+  int length = snprintf(message, sizeof(message),
+                         "%10lu ||| %s ||| %-11.11s %6s ||| %s %-4s %2u/10\r\n",
+                         (unsigned long)nowMs, sensors, displayState, error,
+                         colors, Robot_ColorName(color), (unsigned)process.colorStreak);
   if (length > 0 && length < (int)sizeof(message))
   {
-    (void)HAL_UART_Transmit(&huart3, (uint8_t *)message,
-                            (uint16_t)length, 20U);
+    (void)HAL_UART_Transmit(&huart3, (uint8_t *)message, (uint16_t)length, 20U);
   }
 }
 
-/* Limit yaw before wheel allocation, preserving the requested mean speed.
-   A base speed above the wheel limit has no feasible solution: stop explicitly. */
+/* Không có mẫu hợp lệ thì giữ PWM đang xuất, tiếp tục thử ở chu kỳ sau.
+   Không đưa NaN/Inf vào PI hoặc biến tín hiệu thiếu thành sai số line bằng 0. */
+static void Robot_HoldDrive(const char *reason,
+                            const uint16_t values[LINE_SENSOR_COUNT],
+                            float leftRpm, float rightRpm)
+{
+  LineLyapunov_Reset();
+  ForkNavigation_InvalidateSample();
+  process.endWhiteTicks = 0U;
+  process.loadBlackTicks = 0U;
+  robotStatus = process.whitePaused ? ROBOT_STATUS_STOPPED :
+                process.distanceStarted ? ROBOT_STATUS_RUNNING : ROBOT_STATUS_NO_LINE;
+  uint32_t nowMs = HAL_GetTick();
+  if (!warningReported || nowMs - lastWarningMs >= STATUS_HEARTBEAT_MS)
+  {
+    char message[80];
+    (void)snprintf(message, sizeof(message),
+                   "WARN %s; RETRY\r\n", reason);
+    Robot_Print(message);
+    lastWarningMs = nowMs;
+    warningReported = true;
+  }
+  (void)leftRpm;
+  (void)rightRpm;
+  Robot_LogStatus(process.phase == RUN_TO_LOAD && !process.distanceStarted ?
+                  "WAIT_LINE" : Robot_PhaseName(process.phase), values, 0.0f, false);
+}
+
+/* Giới hạn yaw trước khi phân bổ vận tốc bánh xe, giữ vận tốc trung bình yêu cầu.
+   Base speed vượt giới hạn bánh xe không có nghiệm khả thi: bỏ mẫu lệnh mới. */
 static bool Robot_AllocateWheelRpm(float baseSpeed, float *yawRate,
                                    float *leftSetRpm, float *rightSetRpm)
 {
@@ -259,7 +236,7 @@ static bool Robot_AllocateWheelRpm(float baseSpeed, float *yawRate,
   *yawRate = fminf(yawLimit, fmaxf(-yawLimit, *yawRate));
   float leftSpeed = baseSpeed - 0.5f * WHEEL_SPACING_M * *yawRate;
   float rightSpeed = baseSpeed + 0.5f * WHEEL_SPACING_M * *yawRate;
-  /* Only remove floating-point roundoff at the already-enforced bounds. */
+  /* Chỉ loại bỏ sai số làm tròn floating-point tại các biên đã được giới hạn. */
   *leftSetRpm = fminf(MOTOR_MAX_RPM, fmaxf(0.0f, leftSpeed * rpmPerMeterPerSecond));
   *rightSetRpm = fminf(MOTOR_MAX_RPM, fmaxf(0.0f, rightSpeed * rpmPerMeterPerSecond));
   return true;
@@ -282,67 +259,23 @@ static bool Robot_AllSensorsWhite(const uint16_t values[LINE_SENSOR_COUNT])
   return true;
 }
 
-static void Robot_EndDriveStraight(float leftMeasuredRpm,
-                                   float rightMeasuredRpm, float periodSeconds,
-                                   const char *state)
+static bool Robot_LoadZoneConfirmed(const uint16_t values[LINE_SENSOR_COUNT])
 {
-  float yawRate = 0.0f;
-  float leftSetRpm;
-  float rightSetRpm;
-  if (!Robot_AllocateWheelRpm(END_ADVANCE_SPEED_MPS, &yawRate,
-                              &leftSetRpm, &rightSetRpm))
+  float signals[LINE_SENSOR_COUNT];
+  if (!LineError_GetSignals(values, signals) ||
+      signals[1] < LOAD_BLACK_SIGNAL_MIN ||
+      signals[2] < LOAD_BLACK_SIGNAL_MIN ||
+      signals[3] < LOAD_BLACK_SIGNAL_MIN)
   {
-    Robot_Fault("INFEASIBLE END ADVANCE COMMAND; MOTORS STOPPED\r\n");
-    return;
+    process.loadBlackTicks = 0U;
+    return false;
   }
-  float leftDutyPercent;
-  float rightDutyPercent;
-  SpeedPi_Update(leftSetRpm, rightSetRpm,
-                 leftMeasuredRpm, rightMeasuredRpm, periodSeconds,
-                 &leftDutyPercent, &rightDutyPercent);
-  if (!isfinite(leftDutyPercent) || !isfinite(rightDutyPercent) ||
-      leftDutyPercent < 0.0f || leftDutyPercent > 100.0f ||
-      rightDutyPercent < 0.0f || rightDutyPercent > 100.0f)
+  /* Loại bỏ xung đen 1–2 mẫu; không dùng quãng đường để cho phép nhận vạch. */
+  if (process.loadBlackTicks < LOAD_BLACK_CONFIRM_TICKS)
   {
-    Robot_Fault("INVALID END ADVANCE PI OUTPUT; MOTORS STOPPED\r\n");
-    return;
+    ++process.loadBlackTicks;
   }
-  Motor_SetDuty(leftDutyPercent, rightDutyPercent);
-  robotStatus = ROBOT_STATUS_RUNNING;
-  Robot_LogStatus(state, NULL, 0.0f, leftSetRpm, rightSetRpm,
-                  leftMeasuredRpm, rightMeasuredRpm, 0.0f);
-}
-
-static void Robot_EndAdvanceTask(float distanceMm, float leftMeasuredRpm,
-                                 float rightMeasuredRpm, float periodSeconds)
-{
-  if (distanceMm >= process.endAdvanceTargetMm)
-  {
-    Motor_Stop();
-    SpeedPi_Reset();
-    robotStatus = ROBOT_STATUS_STOPPED;
-    Robot_EnterPhase(STOP_END);
-    char message[72];
-    (void)snprintf(message, sizeof(message),
-                   "END BOX STOP D=%d mm TARGET=%d mm\r\n",
-                   (int)distanceMm, (int)process.endAdvanceTargetMm);
-    Robot_Print(message);
-    return;
-  }
-
-  if (distanceMm > process.lastDistanceMm + 0.05f)
-  {
-    process.lastEncoderMotionMs = HAL_GetTick();
-  }
-  process.lastDistanceMm = distanceMm;
-  if (HAL_GetTick() - process.lastEncoderMotionMs >= ENCODER_STALL_MS)
-  {
-    Robot_Fault("END ADVANCE ENCODER STALL; MOTORS STOPPED\r\n");
-    return;
-  }
-
-  Robot_EndDriveStraight(leftMeasuredRpm, rightMeasuredRpm, periodSeconds,
-                         "END_ADVANCE");
+  return process.loadBlackTicks >= LOAD_BLACK_CONFIRM_TICKS;
 }
 
 static void Robot_ReadColorTask(void)
@@ -358,16 +291,19 @@ static void Robot_ReadColorTask(void)
   ColorSensorStatus result = ColorSensor_Read(&sample);
   if (result == COLOR_SENSOR_NOT_READY)
   {
-    return; /* No new conversion yet; do not count the same sample twice. */
+    return; /* Chưa có kết quả chuyển đổi mới; không đếm lại cùng một mẫu. */
   }
   if (result != COLOR_SENSOR_OK)
   {
     process.candidateColor = COLOR_SENSOR_NONE;
     process.colorStreak = 0U;
+    process.colorSampleValid = false;
     Robot_Print("COLOR READ ERROR; streak reset\r\n");
     return;
   }
 
+  process.lastColorSample = sample;
+  process.colorSampleValid = true;
   ColorSensorColor color = ColorSensor_Detect(&sample);
   if (color == COLOR_SENSOR_NONE)
   {
@@ -384,29 +320,15 @@ static void Robot_ReadColorTask(void)
     process.colorStreak = 1U;
   }
 
-  char message[96];
-  const char *colorName = color == COLOR_SENSOR_RED ? "RED" :
-                          color == COLOR_SENSOR_BLUE ? "BLUE" : "NONE";
-  (void)snprintf(message, sizeof(message),
-                 "COLOR R=%u G=%u B=%u C=%u %s %u/%u\r\n",
-                 (unsigned)sample.red, (unsigned)sample.green,
-                 (unsigned)sample.blue, (unsigned)sample.clear,
-                 colorName, (unsigned)process.colorStreak,
-                 (unsigned)COLOR_CONFIRM_SAMPLES);
-  Robot_Print(message);
-
   if (process.colorStreak >= COLOR_CONFIRM_SAMPLES)
   {
     process.cargoColor = color;
     Robot_Print(color == COLOR_SENSOR_RED ? "CARGO RED\r\n" :
                 "CARGO BLUE\r\n");
-    /* Restart the movement watchdog after the deliberate stop for color. */
+    /* Bắt đầu lại bộ điều khiển sau khi chủ động dừng để đọc màu. */
     LineLyapunov_Reset();
     SpeedPi_Reset();
-    process.lastDistanceMm = Motor_GetDistanceMm();
-    process.lastEncoderMotionMs = HAL_GetTick();
     ForkNavigation_Reset();
-    lineLostTicks = 0U;
     Robot_EnterPhase(RUN_TO_FORK);
     processedTicks = controlTicks;
     lastControlMs = HAL_GetTick();
@@ -436,17 +358,21 @@ static void Robot_StopLoadTask(float leftRpm, float rightRpm)
     return;
   }
 
+  if (HAL_GetTick() - process.lastColorInitMs < COLOR_INIT_RETRY_MS)
+  {
+    return;
+  }
+  process.lastColorInitMs = HAL_GetTick();
+
   char message[64];
-  (void)snprintf(message, sizeof(message), "LOAD STOP AT %d mm\r\n",
-                 (int)Motor_GetDistanceMm());
-  Robot_Print(message);
+  Robot_Print("LOAD STOP; WAIT COLOR SENSOR\r\n");
 
   ColorSensorStatus result = ColorSensor_Init(NULL);
   if (result != COLOR_SENSOR_OK)
   {
     (void)snprintf(message, sizeof(message),
                    "COLOR INIT FAIL status=%d\r\n", (int)result);
-    Robot_Fault(message);
+    Robot_Print(message); /* Giữ dừng tải hàng, tự thử lại; không chốt lỗi. */
     return;
   }
   process.lastColorSampleMs = HAL_GetTick() - COLOR_SAMPLE_INTERVAL_MS;
@@ -458,16 +384,16 @@ bool Robot_Init(void)
   memset(&process, 0, sizeof(process));
   process.cargoColor = COLOR_SENSOR_NONE;
   process.candidateColor = COLOR_SENSOR_NONE;
-  process.loadStopDistanceMm = LOAD_ZONE_CENTER_MM +
-                               LOAD_SENSOR_TO_TRAY_MM - LOAD_BRAKE_LEAD_MM;
   controlTicks = 0U;
   processedTicks = 0U;
+  lastWarningMs = 0U;
+  warningReported = false;
   robotStatus = ROBOT_STATUS_INIT;
   ledTicks = 0U;
   ForkNavigation_Reset();
   LineLyapunov_Reset();
   SpeedPi_Reset();
-  Robot_Print("ROBOT INIT MOTOR DIR CHECK 1\r\n");
+  Robot_Print("ROBOT INIT\r\n");
 
   if (!Motor_Init())
   {
@@ -481,18 +407,12 @@ bool Robot_Init(void)
     Robot_Print("ADC INIT FAIL\r\n");
     return false;
   }
-  {
-    char message[40];
-    (void)snprintf(message, sizeof(message), "BOOT RCC_CSR=%08lX\r\n",
-                   (unsigned long)Calibration_GetBootResetFlags());
-    Robot_Print(message);
-  }
   calibrationMode = !Calibration_Init();
   calibrationReported = false;
   if (calibrationMode)
   {
     Motor_Stop();
-    Robot_Print("LINE CAL: MOVE ALL 5 SENSORS OVER WHITE AND BLACK FOR 10 S\r\n");
+    Robot_Print("LINE CAL: TWO SURFACES; KEEP STILL ~10 S EACH; FOLLOW CAL WHITE/BLACK\r\n");
     return true;
   }
   Robot_Print("LINE CAL: LOADED FROM FLASH; ROBOT READY\r\n");
@@ -506,8 +426,6 @@ bool Robot_Init(void)
   }
   lastControlMs = HAL_GetTick();
   lastLogMs = lastControlMs;
-  lastHeartbeatMs = lastControlMs;
-  process.lastEncoderMotionMs = lastControlMs;
   robotStatus = ROBOT_STATUS_NO_LINE;
   return true;
 }
@@ -526,19 +444,10 @@ void Robot_Task(void)
     }
     return;
   }
-  Robot_LogHeartbeat();
-  if (process.fault)
-  {
-    return;
-  }
-  if (process.phase == READ_COLOR)
-  {
-    Robot_ReadColorTask();
-    return;
-  }
   if (process.phase != RUN_TO_LOAD && process.phase != STOP_LOAD &&
+      process.phase != READ_COLOR &&
       process.phase != RUN_TO_FORK && process.phase != FORK &&
-      process.phase != RUN_TO_END && process.phase != END_ADVANCE)
+      process.phase != RUN_TO_END)
   {
     return;
   }
@@ -546,9 +455,14 @@ void Robot_Task(void)
   uint32_t currentTicks = controlTicks;
   if (currentTicks == processedTicks)
   {
+    if (process.phase == READ_COLOR)
+    {
+      Robot_ReadColorTask();
+      return;
+    }
     if (HAL_GetTick() - lastControlMs >= 100U)
     {
-      Robot_Fault("NO TIM2 TICK; MOTORS STOPPED\r\n");
+      Robot_HoldDrive("NO TIM2 TICK", NULL, 0.0f, 0.0f);
     }
     return;
   }
@@ -567,62 +481,102 @@ void Robot_Task(void)
 
   if (!isfinite(periodSeconds) || periodSeconds <= 0.0f)
   {
-    Robot_Fault("INVALID CONTROL PERIOD; MOTORS STOPPED\r\n");
+    Robot_HoldDrive("INVALID CONTROL PERIOD", NULL, 0.0f, 0.0f);
     return;
   }
   Motor_ReadSpeed(periodSeconds, &leftMeasuredRpm, &rightMeasuredRpm);
-  if (!isfinite(leftMeasuredRpm) || !isfinite(rightMeasuredRpm))
+  /* Khởi tạo/tích phân của color sensor và I2C có thể kéo dài nhiều timer tick.
+     Motor đã dừng trong READ_COLOR; dùng thời gian thực tế đã trôi qua để tính RPM. */
+  if (elapsedTicks != 1U && process.phase != READ_COLOR)
   {
-    Robot_Fault("INVALID WHEEL SPEED; MOTORS STOPPED\r\n");
-    return;
-  }
-  if (elapsedTicks != 1U)
-  {
-    Motor_Stop();
     LineLyapunov_Reset();
-    SpeedPi_Reset();
+    ForkNavigation_InvalidateSample();
     process.endWhiteTicks = 0U;
-    robotStatus = ROBOT_STATUS_ERROR;
-    Robot_LogStatus("MISSED TICK", NULL, 0.0f, 0.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f);
+    process.loadBlackTicks = 0U;
+    /* Vẫn đọc mẫu hiện tại, dùng dt thực tế đã trôi qua cho encoder và PI. */
+  }
+
+  if (process.phase == READ_COLOR)
+  {
+    Robot_ReadColorTask();
+    bool lineRead = LineSensor_Read(lineValues);
+    Robot_LogStatus(Robot_PhaseName(process.phase), lineRead ? lineValues : NULL,
+                    0.0f, false);
     return;
   }
 
   if (process.phase == STOP_LOAD)
   {
+    bool lineRead = LineSensor_Read(lineValues);
+    Robot_LogStatus("STOP_LOAD", lineRead ? lineValues : NULL, 0.0f, false);
     Robot_StopLoadTask(leftMeasuredRpm, rightMeasuredRpm);
-    return;
-  }
-
-  float distanceMm = Motor_GetDistanceMm();
-  if (process.phase == END_ADVANCE)
-  {
-    Robot_EndAdvanceTask(distanceMm, leftMeasuredRpm, rightMeasuredRpm,
-                         periodSeconds);
-    return;
-  }
-  if (process.phase == RUN_TO_LOAD && process.distanceStarted &&
-      distanceMm >= process.loadStopDistanceMm)
-  {
-    Motor_Stop();
-    LineLyapunov_Reset();
-    SpeedPi_Reset();
-    process.stoppedTicks = 0U;
-    robotStatus = ROBOT_STATUS_STOPPED;
-    Robot_EnterPhase(STOP_LOAD);
     return;
   }
 
   if (!LineSensor_Read(lineValues))
   {
+    Robot_HoldDrive("ADC READ FAIL", NULL, leftMeasuredRpm, rightMeasuredRpm);
+    return;
+  }
+
+  /* Dừng trắng là tạm thời trong mọi pha đang chạy. Không đổi pha nhiệm vụ,
+     vẫn quét ADC mỗi tick để tự chạy lại khi có line hợp lệ. */
+  if (Robot_AllSensorsWhite(lineValues))
+  {
+    process.loadBlackTicks = 0U;
+    if (process.endWhiteTicks < END_WHITE_CONFIRM_TICKS)
+    {
+      ++process.endWhiteTicks;
+    }
+    LineLyapunov_Reset();
+    if (process.distanceStarted && !process.whitePaused &&
+        process.endWhiteTicks >= END_WHITE_CONFIRM_TICKS)
+    {
+      Motor_Stop();
+      SpeedPi_Reset();
+      ForkNavigation_Reset();
+      process.whitePaused = true;
+      robotStatus = ROBOT_STATUS_STOPPED;
+      Robot_Print("WHITE PAUSE 5/5; WAITING FOR LINE\r\n");
+    }
+    Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, 0.0f, false);
+    return;
+  }
+  process.endWhiteTicks = 0U;
+
+  if (process.whitePaused)
+  {
+    if (!LineError_Calculate(lineValues, &errorMeters) ||
+        !isfinite(leftMeasuredRpm) || !isfinite(rightMeasuredRpm))
+    {
+      Robot_HoldDrive("WAIT VALID LINE", lineValues,
+                      leftMeasuredRpm, rightMeasuredRpm);
+      return;
+    }
+    LineLyapunov_Reset();
+    SpeedPi_Reset();
+    ForkNavigation_Reset();
+    process.whitePaused = false;
+    /* Sau khi mất hẳn line trong nhánh, bám line được đặt lại bằng cả 5 mắt;
+       không mang offset cặp sensor và reference cua cũ sang line mới. */
+    if (process.phase == FORK)
+    {
+      Robot_EnterPhase(RUN_TO_END);
+    }
+    Robot_Print("LINE REACQUIRED; RESUME ALL 5 SENSORS\r\n");
+  }
+
+  if (process.phase == RUN_TO_LOAD && Robot_LoadZoneConfirmed(lineValues))
+  {
     Motor_Stop();
     LineLyapunov_Reset();
     SpeedPi_Reset();
-    process.endWhiteTicks = 0U;
-    process.lastEncoderMotionMs = HAL_GetTick();
-    robotStatus = ROBOT_STATUS_ERROR;
-    Robot_LogStatus("ADC READ FAIL", NULL, 0.0f, 0.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f);
+    process.stoppedTicks = 0U;
+    process.lastColorInitMs = HAL_GetTick() - COLOR_INIT_RETRY_MS;
+    robotStatus = ROBOT_STATUS_STOPPED;
+    Robot_EnterPhase(STOP_LOAD);
+    lastLogMs = HAL_GetTick() - UART_LOG_INTERVAL_MS;
+    Robot_LogStatus("STOP_LOAD", lineValues, 0.0f, false);
     return;
   }
 
@@ -633,66 +587,33 @@ void Robot_Task(void)
       if (process.cargoColor != COLOR_SENSOR_RED &&
           process.cargoColor != COLOR_SENSOR_BLUE)
       {
-        Robot_Fault("FORK COLOR MISSING; MOTORS STOPPED\r\n");
+        Robot_HoldDrive("FORK COLOR MISSING", lineValues,
+                        leftMeasuredRpm, rightMeasuredRpm);
         return;
       }
       ForkNavigation_Begin();
-      process.forkDetectedDistanceMm = distanceMm;
-      lineLostTicks = 0U;
       LineLyapunov_Reset();
       Robot_EnterPhase(FORK);
-      char message[128];
-      (void)snprintf(message, sizeof(message),
-                     "FORK SELECT %s D=%d mm A=%u,%u,%u,%u,%u\r\n",
-                     process.cargoColor == COLOR_SENSOR_RED ? "RED LEFT" :
-                     "BLUE RIGHT", (int)distanceMm,
-                     (unsigned)lineValues[0], (unsigned)lineValues[1],
-                     (unsigned)lineValues[2], (unsigned)lineValues[3],
-                     (unsigned)lineValues[4]);
-      Robot_Print(message);
+      Robot_Print(process.cargoColor == COLOR_SENSOR_RED ?
+                  "FORK SELECT RED LEFT\r\n" : "FORK SELECT BLUE RIGHT\r\n");
     }
   }
 
-  bool endAreaEligible = process.phase == RUN_TO_END &&
-                         distanceMm - process.forkDetectedDistanceMm >=
-                         END_MIN_AFTER_FORK_MM;
-  if (endAreaEligible && Robot_AllSensorsWhite(lineValues))
+  if (!isfinite(leftMeasuredRpm) || !isfinite(rightMeasuredRpm))
   {
-    if (process.endWhiteTicks == 0U)
-    {
-      process.endWhiteStartDistanceMm = distanceMm;
-      process.endAdvanceTargetMm = distanceMm + END_ADVANCE_DISTANCE_MM;
-      SpeedPi_Reset();
-    }
-    if (process.endWhiteTicks < END_LINE_LOST_TICKS)
-    {
-      ++process.endWhiteTicks;
-    }
-    lineLostTicks = 0U;
-    LineLyapunov_Reset();
-    if (process.endWhiteTicks < END_LINE_LOST_TICKS)
-    {
-      Robot_EndDriveStraight(leftMeasuredRpm, rightMeasuredRpm, periodSeconds,
-                             "END_WHITE");
-      return;
-    }
-    Robot_EnterPhase(END_ADVANCE);
-    char message[88];
-    (void)snprintf(message, sizeof(message),
-                   "END WHITE CONFIRMED D=%d mm TARGET=%d mm\r\n",
-                   (int)process.endWhiteStartDistanceMm,
-                   (int)process.endAdvanceTargetMm);
-    Robot_Print(message);
-    Robot_EndAdvanceTask(distanceMm, leftMeasuredRpm, rightMeasuredRpm,
-                         periodSeconds);
+    Robot_HoldDrive("INVALID WHEEL SPEED", lineValues,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
-  process.endWhiteTicks = 0U;
 
   bool selectedSideSeen = false;
   bool branchAcquired = false;
   bool estimatorSampleValid = true;
-  bool lineValid = process.phase == FORK ?
+  /* Keep the selected group after acquisition; Reset() on the existing
+     white-pause/reposition path still restores normal all-sensor tracking. */
+  bool useBranchGroup = process.phase == FORK ||
+                        (process.phase == RUN_TO_END && ForkNavigation_IsActive());
+  bool lineValid = useBranchGroup ?
                    ForkNavigation_Calculate(lineValues,
                                             process.cargoColor == COLOR_SENSOR_RED,
                                             &errorMeters, &selectedSideSeen,
@@ -700,133 +621,40 @@ void Robot_Task(void)
                    LineError_Calculate(lineValues, &errorMeters);
   if (!lineValid)
   {
-    uint8_t lostLimit = endAreaEligible ? END_LINE_LOST_TICKS :
-                        LINE_LOST_CONFIRM_TICKS;
-    if (lineLostTicks < lostLimit)
-    {
-      ++lineLostTicks;
-    }
-    if (process.distanceStarted && lineLostTicks < lostLimit)
-    {
-      /* Keep the previous PWM briefly across a gap in the painted line. */
-      LineLyapunov_Reset();
-      return;
-    }
-    Motor_Stop();
-    LineLyapunov_Reset();
-    SpeedPi_Reset();
-    if (process.phase == FORK)
-    {
-      char message[112];
-      (void)snprintf(message, sizeof(message),
-                     "FORK LINE LOST D=%d A=%u,%u,%u,%u,%u; STOPPED\r\n",
-                     (int)distanceMm, (unsigned)lineValues[0],
-                     (unsigned)lineValues[1], (unsigned)lineValues[2],
-                     (unsigned)lineValues[3], (unsigned)lineValues[4]);
-      Robot_Fault(message);
-      return;
-    }
-    if (endAreaEligible)
-    {
-      robotStatus = ROBOT_STATUS_STOPPED;
-      Robot_EnterPhase(STOP_END);
-      char message[64];
-      (void)snprintf(message, sizeof(message),
-                     "END LINE EXIT D=%d mm; MOTORS STOPPED\r\n",
-                     (int)distanceMm);
-      Robot_Print(message);
-      return;
-    }
-    process.lastEncoderMotionMs = HAL_GetTick();
-    robotStatus = ROBOT_STATUS_NO_LINE;
-    Robot_LogStatus("NO LINE", lineValues, 0.0f, 0.0f, 0.0f,
-                    leftMeasuredRpm, rightMeasuredRpm, 0.0f);
+    Robot_HoldDrive(process.phase == FORK ? "FORK LINE LOST" : "NO LINE",
+                    lineValues, leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
-  lineLostTicks = 0U;
 
   if (process.phase == FORK)
   {
-    if (ForkNavigation_TimedOut(HAL_GetTick() - process.phaseStartedMs))
-    {
-      Robot_Fault("FORK TIMEOUT; BRANCH NOT ACQUIRED; MOTORS STOPPED\r\n");
-      return;
-    }
     if (ForkNavigation_AdvanceAcquisition(selectedSideSeen, branchAcquired))
     {
-      uint32_t forkDurationMs = HAL_GetTick() - process.phaseStartedMs;
-      LineLyapunov_Reset();
+      /* The selected group already provides a real centre-referenced
+         measurement. Do not switch to both branches or reset its history. */
       ForkNavigation_BeginExit();
       Robot_EnterPhase(RUN_TO_END);
-      char message[128];
-      (void)snprintf(message, sizeof(message),
-                     "FORK BRANCH ACQUIRED T=%lu ms D=%d mm A=%u,%u,%u,%u,%u; TO_END\r\n",
-                     (unsigned long)forkDurationMs, (int)distanceMm,
-                     (unsigned)lineValues[0], (unsigned)lineValues[1],
-                     (unsigned)lineValues[2], (unsigned)lineValues[3],
-                     (unsigned)lineValues[4]);
-      Robot_Print(message);
+      Robot_Print("FORK BRANCH ACQUIRED; FOLLOW LINE\r\n");
       estimatorSampleValid = true;
-      if (!LineError_Calculate(lineValues, &errorMeters))
-      {
-        Robot_Fault("FORK EXIT LINE LOST; MOTORS STOPPED\r\n");
-        return;
-      }
     }
   }
 
   if (!process.distanceStarted)
   {
-    /* The first valid line marks the start of motion and the 2000 mm route. */
+    /* Line hợp lệ đầu tiên đánh dấu lúc bắt đầu đo hành trình để giám sát/log. */
     Motor_ResetDistance();
     process.distanceStarted = true;
-    process.lastDistanceMm = 0.0f;
-    process.lastEncoderMotionMs = HAL_GetTick();
-    distanceMm = 0.0f;
-    Robot_Print("DISTANCE START 0 mm\r\n");
-  }
-
-  if (distanceMm > process.lastDistanceMm + 0.05f)
-  {
-    process.lastEncoderMotionMs = HAL_GetTick();
-  }
-  process.lastDistanceMm = distanceMm;
-  if (HAL_GetTick() - process.lastEncoderMotionMs >= ENCODER_STALL_MS)
-  {
-    int32_t leftCounts;
-    int32_t rightCounts;
-    uint32_t leftPwmPercent;
-    uint32_t rightPwmPercent;
-    bool standbyEnabled;
-    char message[128];
-    Motor_GetTravelCounts(&leftCounts, &rightCounts);
-    Motor_GetDriveState(&leftPwmPercent, &rightPwmPercent, &standbyEnabled);
-    (void)snprintf(message, sizeof(message),
-                   "ENCODER STALL D=%d L=%ld R=%ld PWM=%lu/%lu STBY=%u A=%u,%u,%u,%u,%u\r\n",
-                   (int)distanceMm, (long)leftCounts, (long)rightCounts,
-                   (unsigned long)leftPwmPercent,
-                   (unsigned long)rightPwmPercent,
-                   standbyEnabled ? 1U : 0U,
-                   (unsigned)lineValues[0], (unsigned)lineValues[1],
-                   (unsigned)lineValues[2], (unsigned)lineValues[3],
-                   (unsigned)lineValues[4]);
-    Robot_Fault(message);
-    return;
   }
 
   float baseSpeed = ROBOT_CRUISE_SPEED_MPS;
-  if (process.phase == RUN_TO_LOAD &&
-      distanceMm >= process.loadStopDistanceMm - LOAD_SLOWDOWN_MM)
-  {
-    baseSpeed = LOAD_APPROACH_SPEED_MPS;
-  }
-  else if (process.phase == FORK)
+  if (process.phase == FORK)
   {
     baseSpeed = ForkNavigation_SpeedMps();
   }
   if (!isfinite(errorMeters))
   {
-    Robot_Fault("INVALID LINE ERROR; MOTORS STOPPED\r\n");
+    Robot_HoldDrive("INVALID LINE ERROR", lineValues,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
   float yawRate = process.phase == FORK ?
@@ -844,14 +672,16 @@ void Robot_Task(void)
                                       periodSeconds);
   if (!isfinite(yawRate))
   {
-    Robot_Fault("INVALID LYAPUNOV OUTPUT; MOTORS STOPPED\r\n");
+    Robot_HoldDrive("INVALID LYAPUNOV OUTPUT", lineValues,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
   float leftSetRpm;
   float rightSetRpm;
   if (!Robot_AllocateWheelRpm(baseSpeed, &yawRate, &leftSetRpm, &rightSetRpm))
   {
-    Robot_Fault("INFEASIBLE WHEEL COMMAND; MOTORS STOPPED\r\n");
+    Robot_HoldDrive("INFEASIBLE WHEEL COMMAND", lineValues,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
 
@@ -862,20 +692,15 @@ void Robot_Task(void)
       leftDutyPercent < 0.0f || leftDutyPercent > 100.0f ||
       rightDutyPercent < 0.0f || rightDutyPercent > 100.0f)
   {
-    Robot_Fault("INVALID PI OUTPUT; MOTORS STOPPED\r\n");
+    SpeedPi_Reset();
+    Robot_HoldDrive("INVALID PI OUTPUT", lineValues,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
   Motor_SetDuty(leftDutyPercent, rightDutyPercent);
   robotStatus = ROBOT_STATUS_RUNNING;
-  const char *state = process.phase == RUN_TO_FORK ? "TO_FORK" :
-                      process.phase == FORK ?
-                      (process.cargoColor == COLOR_SENSOR_RED ?
-                       "FORK_RED" : "FORK_BLUE") :
-                      process.phase == RUN_TO_END ? "TO_END" : "TO_LOAD";
-  Robot_LogStatus(state,
-                  lineValues, errorMeters, leftSetRpm,
-                  rightSetRpm, leftMeasuredRpm,
-                  rightMeasuredRpm, yawRate);
+  Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, errorMeters,
+                  estimatorSampleValid);
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *timer)
@@ -883,15 +708,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *timer)
   if (timer == &htim2)
   {
     ++controlTicks;
-    /* Fast: no line; medium: stopped; slow: running; off: control fault. */
-    if (robotStatus == ROBOT_STATUS_ERROR)
-    {
-      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-      ledTicks = 0U;
-    }
-    else if (robotStatus == ROBOT_STATUS_NO_LINE ||
-             robotStatus == ROBOT_STATUS_RUNNING ||
-             robotStatus == ROBOT_STATUS_STOPPED)
+    /* Nháy nhanh: chờ line; vừa: đang dừng tạm; chậm: đang chạy. */
+    if (robotStatus == ROBOT_STATUS_NO_LINE ||
+        robotStatus == ROBOT_STATUS_RUNNING ||
+        robotStatus == ROBOT_STATUS_STOPPED)
     {
       uint8_t halfPeriodTicks = robotStatus == ROBOT_STATUS_NO_LINE ? 10U :
                                 robotStatus == ROBOT_STATUS_STOPPED ? 25U : 50U;

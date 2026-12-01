@@ -1,10 +1,12 @@
-/* Include production orchestration to inspect FSM boundaries without adding
-   test hooks to firmware. Only hardware I/O is stubbed; line and control math
-   are real. Capture PI inputs while still executing the unchanged PI code. */
+/* Include phần điều phối thực tế để kiểm tra các ranh giới FSM mà không thêm
+   test hook vào firmware. Chỉ stub I/O phần cứng; phép tính line và điều khiển
+   dùng code thực tế. Ghi nhận input của PI trong khi vẫn chạy nguyên code PI. */
 #include <assert.h>
 #include <float.h>
 #include <stdlib.h>
 #include "robot_internal.h"
+#include "../../Core/Robot/lyapunov.c"
+#include "../../Core/Robot/fork_navigation.c"
 #define SpeedPi_Update RealSpeedPi_Update
 #define SpeedPi_Reset RealSpeedPi_Reset
 #include "../../Core/Robot/pi_controller.c"
@@ -19,8 +21,16 @@ static uint16_t adc[5];
 static bool adcOk, stopped, invalidPi;
 static float distance, measuredLeft, measuredRight, setLeft, setRight;
 static unsigned piCalls, piResets, motorCalls, txLength, txCount;
+static unsigned stopCalls, colorReads;
+static float driveLeft, driveRight, lastPiPeriod;
 static ColorSensorColor sampleColor;
 static char tx[256];
+static char lastControlFrame[112];
+static char lastWarning[80];
+static unsigned phaseFrames[8];
+static bool delayColorInit;
+static ColorSensorStatus colorInitResult;
+static unsigned colorInitCalls;
 
 uint32_t HAL_GetTick(void) { return now; }
 int HAL_UART_Transmit(UART_HandleTypeDef *h, uint8_t *s, uint16_t n, uint32_t t)
@@ -28,6 +38,18 @@ int HAL_UART_Transmit(UART_HandleTypeDef *h, uint8_t *s, uint16_t n, uint32_t t)
   (void)h; (void)t;
   assert(n < sizeof(tx));
   memcpy(tx, s, n); tx[n] = '\0'; txLength = n; ++txCount;
+  if (strncmp(tx, "WARN ", 5) == 0)
+  {
+    assert(n < sizeof(lastWarning));
+    memcpy(lastWarning, tx, n + 1U);
+  }
+  unsigned long timestamp;
+  if (strstr(tx, "|||") != NULL && sscanf(tx, "%lu", &timestamp) == 1)
+  {
+    assert(process.phase <= RUN_TO_END && n < sizeof(lastControlFrame));
+    ++phaseFrames[process.phase];
+    memcpy(lastControlFrame, tx, n + 1U);
+  }
   return HAL_OK;
 }
 int HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *h) { (void)h; return HAL_OK; }
@@ -39,8 +61,8 @@ CalibrationStatus Calibration_Task(void) { return CALIBRATION_SAVED; }
 bool LineSensor_Init(void) { return true; }
 bool LineSensor_Read(uint16_t v[LINE_SENSOR_COUNT])
 { memcpy(v, adc, sizeof(adc)); return adcOk; }
-bool Motor_Init(void) { stopped = true; return true; }
-void Motor_Stop(void) { stopped = true; }
+bool Motor_Init(void) { stopped = true; driveLeft = driveRight = 0; return true; }
+void Motor_Stop(void) { stopped = true; ++stopCalls; driveLeft = driveRight = 0; }
 void Motor_ResetDistance(void) { distance = 0; }
 float Motor_GetDistanceMm(void) { return distance; }
 void Motor_ReadSpeed(float dt, float *l, float *r)
@@ -51,20 +73,31 @@ void Motor_SetDuty(float l, float r)
 {
   assert(isfinite(l) && l >= 0 && l <= 100);
   assert(isfinite(r) && r >= 0 && r <= 100);
-  stopped = false; ++motorCalls;
+  stopped = false; ++motorCalls; driveLeft = l; driveRight = r;
 }
 void Motor_GetTravelCounts(int32_t *l, int32_t *r) { *l = 100; *r = 100; }
 void Motor_GetDriveState(uint32_t *l, uint32_t *r, bool *s)
-{ *l = 50; *r = 50; *s = !stopped; }
-ColorSensorStatus ColorSensor_Init(uint8_t *id) { (void)id; return COLOR_SENSOR_OK; }
+{ *l = (uint32_t)lroundf(driveLeft); *r = (uint32_t)lroundf(driveRight); *s = !stopped; }
+ColorSensorStatus ColorSensor_Init(uint8_t *id)
+{
+  (void)id;
+  ++colorInitCalls;
+  if (delayColorInit)
+  {
+    now += 113U; /* Quá trình khởi tạo thực tế chờ 3 + 110 ms. */
+    controlTicks += 11U;
+  }
+  return colorInitResult;
+}
 ColorSensorStatus ColorSensor_Read(ColorSensorSample *s)
-{ memset(s, 0, sizeof(*s)); return COLOR_SENSOR_OK; }
+{ ++colorReads; memset(s, 0, sizeof(*s)); return COLOR_SENSOR_OK; }
 ColorSensorColor ColorSensor_Detect(const ColorSensorSample *s)
 { (void)s; return sampleColor; }
 void SpeedPi_Reset(void) { ++piResets; RealSpeedPi_Reset(); }
 void SpeedPi_Update(float l, float r, float ml, float mr, float dt, float *dl, float *dr)
 {
   setLeft = l; setRight = r; ++piCalls;
+  lastPiPeriod = dt;
   assert(ml == measuredLeft && mr == measuredRight);
   RealSpeedPi_Update(l, r, ml, mr, dt, dl, dr);
   if (invalidPi) *dl = NAN;
@@ -95,23 +128,82 @@ static void tick(void)
   HAL_TIM_PeriodElapsedCallback(&htim2);
   Robot_Task();
 }
+static void confirm_load(void)
+{
+  for (unsigned i=0; i<LOAD_BLACK_CONFIRM_TICKS; ++i) tick();
+}
 static void setup(void)
 {
   now = 0; distance = 0; measuredLeft = measuredRight = 60;
-  adcOk = true; invalidPi = false; lineLostTicks = 0;
+  adcOk = true; invalidPi = false;
+  delayColorInit = false;
+  colorInitResult = COLOR_SENSOR_OK;
+  colorInitCalls = 0U;
+  memset(phaseFrames, 0, sizeof(phaseFrames));
+  lastControlFrame[0] = '\0';
+  lastWarning[0] = '\0';
   pattern(0,0,1,0,0);
   uint16_t white[] = {1000,1000,1000,1000,1000};
   uint16_t black[] = {3000,3000,3000,3000,3000};
   assert(LineError_SetCalibration(white, black));
   assert(Robot_Init());
   piCalls = piResets = motorCalls = 0;
+  stopCalls = colorReads = 0;
 }
 static void seed_estimator(void)
 {
   LineLyapunov_Reset();
-  for (int i=0; i<80; ++i)
+  for (int i=0; i<200; ++i)
     LineLyapunov_Update(0, .25f, 50, 70, .01f);
   assert(fabsf(LineLyapunov_GetOmegaRef()) > .1f);
+}
+
+static void load_area_telemetry(void)
+{
+  setup(); tick();
+  delayColorInit = true;
+  pattern(0,1,1,1,0);
+  for (unsigned i=1; i<LOAD_BLACK_CONFIRM_TICKS; ++i) tick();
+  lastLogMs = now - 100U;
+  tick();
+  assert(process.phase == STOP_LOAD && stopped);
+  assert(phaseFrames[STOP_LOAD] == 1U);
+  assert(strstr(lastControlFrame, "STOP_LOAD") && strstr(lastControlFrame, "---"));
+  assert(strstr(lastControlFrame, "1000 3000 3000 3000 1000"));
+
+  measuredLeft = measuredRight = 0;
+  for (int i = 0; i < 15; ++i) tick();
+  assert(process.phase == READ_COLOR && stopped);
+  assert(phaseFrames[STOP_LOAD] >= 2U);
+  sampleColor = COLOR_SENSOR_RED;
+  for (int i = 0; i < 10; ++i)
+  {
+    now += 120U;
+    controlTicks += 12U;
+    Robot_Task();
+    assert(stopped);
+    assert(strstr(lastControlFrame, "---") && strstr(lastControlFrame, "RED"));
+    assert(strstr(lastControlFrame, i < 9 ? "READ_COLOR" : "RUN_TO_FORK"));
+    if (i < 9) assert(process.phase == READ_COLOR);
+  }
+  assert(phaseFrames[READ_COLOR] == 9U);
+  assert(process.phase == RUN_TO_FORK && process.cargoColor == COLOR_SENSOR_RED);
+  measuredLeft = measuredRight = 60;
+  lastLogMs = now - 100U;
+  tick();
+  assert(!stopped && phaseFrames[RUN_TO_FORK] == 2U);
+  unsigned readsAfterColor = colorReads, stopsAfterLoad = stopCalls;
+  /* Sau tải hàng: trắng thì dừng tạm; ADC lỗi không mở dừng; có line tự chạy lại. */
+  pattern(0,0,0,0,0);
+  for (int i=0; i<100; ++i) tick();
+  assert(stopped && process.whitePaused && stopCalls == stopsAfterLoad + 1U);
+  adcOk = false;
+  for (int i=0; i<10; ++i) tick();
+  assert(stopped && process.whitePaused);
+  adcOk = true; pattern(0,0,1,0,0);
+  for (int i=0; i<200; ++i) tick();
+  assert(!stopped && process.phase == RUN_TO_FORK);
+  assert(colorReads == readsAfterColor && stopCalls == stopsAfterLoad + 1U);
 }
 static void cleared(void)
 {
@@ -119,6 +211,7 @@ static void cleared(void)
   near(LineLyapunov_GetOmegaRef(), 0, 0);
   near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
 }
+#ifndef ROBOT_UART_TEST_ONLY
 static void allocation(void)
 {
   float maxSpeed = MOTOR_MAX_RPM / (60.0f / (PI_F * WHEEL_DIAMETER_M));
@@ -163,25 +256,91 @@ static void fork_inner_capture(void)
     }
     if (turnLeft) pattern(0,0,0,1,0);
     else pattern(0,1,0,0,0);
-    for (int i=0; i<5; ++i)
+    for (unsigned i=0; i<FORK_ACQUIRED_TICKS; ++i)
     {
       assert(ForkNavigation_Calculate(adc, turnLeft != 0, &error,
                                       &side, &acquired, &sample));
       assert(side && sample && acquired);
-      assert(ForkNavigation_AdvanceAcquisition(side, acquired) == (i==4));
+      assert(ForkNavigation_AdvanceAcquisition(side, acquired) == (i+1U == FORK_ACQUIRED_TICKS));
     }
   }
 }
+static void load_marker(void)
+{
+  /* Không giảm tốc hoặc dừng theo các mốc quãng đường cũ. */
+  setup(); tick();
+  const float distances[] = {1900.0f, 2100.0f, 5000.0f};
+  for (unsigned i = 0; i < sizeof(distances) / sizeof(distances[0]); ++i)
+  {
+    distance = distances[i]; tick();
+    assert(process.phase == RUN_TO_LOAD && !stopped);
+    near((speed(setLeft) + speed(setRight)) / 2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
+  }
+  /* Thiếu bất kỳ mắt nào trong S2/S3/S4 đều chưa phải vạch tải hàng. */
+  for (unsigned missing = 1; missing <= 3; ++missing)
+  {
+    setup(); tick();
+    pattern(1,1,1,1,1); adc[missing] = 1000;
+    for (int j=0; j<10; ++j) tick();
+    assert(process.phase == RUN_TO_LOAD && !stopped);
+  }
+  for (unsigned outsideBlack = 0; outsideBlack <= 1; ++outsideBlack)
+  {
+    setup(); tick();
+    distance = 25; /* Bắt vạch ngay cả khi chưa đến mốc encoder cũ. */
+    pattern(outsideBlack,1,1,1,outsideBlack);
+    seed_estimator(); confirm_load();
+    assert(process.phase == STOP_LOAD && stopped);
+    cleared();
+    pattern(0,0,1,0,0); tick();
+    assert(process.phase == STOP_LOAD && stopped);
+  }
+  /* Ngưỡng đen dùng tín hiệu sau calibration, bao gồm đúng biên 0.50. */
+  setup(); tick(); pattern(0,1,1,1,0); adc[2] = 1999;
+  tick(); assert(process.phase == RUN_TO_LOAD && !stopped);
+  adc[2] = 2000; confirm_load(); assert(process.phase == STOP_LOAD && stopped);
+}
+static void load_marker_noise(void)
+{
+  setup(); tick();
+  /* Line hẹp và xung đen 1–2 mẫu không được đưa xe vào READ_COLOR. */
+  for (unsigned count=1; count<LOAD_BLACK_CONFIRM_TICKS; ++count)
+  {
+    pattern(0,1,1,1,0);
+    for (unsigned i=0; i<count; ++i) tick();
+    assert(process.phase == RUN_TO_LOAD && !stopped);
+    pattern(0,0,1,0,0); tick();
+    assert(process.loadBlackTicks == 0U);
+  }
+  /* Mẫu ADC lỗi/trễ tick phải ngắt chuỗi, không đếm nối hai đợt đen. */
+  pattern(0,1,1,1,0); tick(); tick();
+  adcOk=false; tick(); adcOk=true;
+  tick(); assert(process.loadBlackTicks == 1U && !stopped);
+  now += 20; controlTicks += 2; Robot_Task();
+  assert(process.loadBlackTicks == 1U && !stopped);
+  pattern(0,0,0,0,0); tick();
+  assert(process.loadBlackTicks == 0U && !stopped);
+  pattern(0,1,1,1,0);
+  for (unsigned i=1; i<LOAD_BLACK_CONFIRM_TICKS; ++i)
+  {
+    tick(); assert(!stopped && process.phase == RUN_TO_LOAD);
+  }
+  tick();
+  assert(stopped && process.phase == STOP_LOAD && stopCalls == 1U);
+  assert(strstr(lastControlFrame, "1000 3000 3000 3000 1000"));
+  assert(strstr(lastControlFrame, "STOP_LOAD"));
+}
 static void mission(ColorSensorColor color)
 {
+  const float expectedWn = 3.2150809f; /* Tp = 1.35 s, zeta = 0.69. */
   setup(); tick();
   assert(process.phase == RUN_TO_LOAD && !stopped);
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
-  distance = process.loadStopDistanceMm - 100;
+  distance = 2000;
   pattern(0,0,1,1,0); LineLyapunov_Reset(); tick();
-  near((speed(setLeft)+speed(setRight))/2, .10f, 1e-6f);
-  near(yaw(), .452f*.452f/.10f*.0075f, 1e-6f);
-  seed_estimator(); distance = process.loadStopDistanceMm; tick();
+  near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
+  near(yaw(), expectedWn*expectedWn/ROBOT_CRUISE_SPEED_MPS*.0075f, 1e-6f);
+  seed_estimator(); pattern(0,1,1,1,0); confirm_load();
   assert(process.phase == STOP_LOAD && stopped); cleared();
   measuredLeft = measuredRight = 0;
   for (int i=0; i<15; ++i) tick();
@@ -189,178 +348,332 @@ static void mission(ColorSensorColor color)
   sampleColor = color;
   for (int i=0; i<10; ++i) { now += 120; Robot_Task(); }
   assert(process.phase == RUN_TO_FORK && process.cargoColor == color); cleared();
+  measuredLeft = measuredRight = 60; tick(); /* Vạch tải hàng không gây dừng lần hai. */
+  assert(process.phase == RUN_TO_FORK && !stopped);
   pattern(0,0,1,0,0); measuredLeft = measuredRight = 60; tick();
   assert(!stopped);
   pattern(1,1,0,1,1);
-  tick(); tick(); assert(process.phase == RUN_TO_FORK);
+  for (unsigned i=1; i<FORK_PATTERN_TICKS; ++i)
+  {
+    tick(); assert(process.phase == RUN_TO_FORK);
+  }
   seed_estimator(); unsigned resets=piResets; tick();
   assert(process.phase == FORK); assert(piResets == resets);
   near(LineLyapunov_GetE3(), 0, 0);
   near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
   near(LineLyapunov_GetOmegaRef(),
-       (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) * .70f, 1e-6f);
-  float initialOmegaRef = (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) * .70f;
+       (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) * ROBOT_CRUISE_SPEED_MPS *
+       FORK_INITIAL_CURVATURE_INV_M, 1e-6f);
+  float initialOmegaRef = (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) *
+                          ROBOT_CRUISE_SPEED_MPS * FORK_INITIAL_CURVATURE_INV_M;
   float e3Star = asinf(LINE_SENSOR_D_M * initialOmegaRef /
                         ROBOT_CRUISE_SPEED_MPS);
-  near(yaw(), (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) *
-       (1.13f * 1.13f / ROBOT_CRUISE_SPEED_MPS * .0075f) + initialOmegaRef +
-       (1.13f * 1.13f / ROBOT_CRUISE_SPEED_MPS) * LINE_SENSOR_D_M * e3Star -
-       (2.0f * .69f * 1.13f) * LINE_SENSOR_D_M * initialOmegaRef /
-       ROBOT_CRUISE_SPEED_MPS,
-       1e-6f);
+  float expectedYaw = (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) *
+       (expectedWn * expectedWn / ROBOT_CRUISE_SPEED_MPS * .0075f) + initialOmegaRef +
+       (expectedWn * expectedWn / ROBOT_CRUISE_SPEED_MPS) * LINE_SENSOR_D_M * e3Star -
+       (2.0f * .69f * expectedWn) * LINE_SENSOR_D_M * initialOmegaRef /
+       ROBOT_CRUISE_SPEED_MPS;
+  near(yaw(), fminf(FORK_MAX_YAW_RAD_S, fmaxf(-FORK_MAX_YAW_RAD_S, expectedYaw)), 1e-6f);
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
 
-  /* Side pair -> synthetic center -> side pair: no cross-reference history. */
-  seed_estimator(); pattern(0,0,1,0,0); tick();
-  cleared(); near(yaw(), 0, 1e-6f); assert(process.phase == FORK);
-  if (color == COLOR_SENSOR_RED) pattern(0,0,0,1,1);
-  else pattern(1,1,0,0,0);
-  tick(); assert(process.phase == FORK);
-  near(LineLyapunov_GetE3(), 0, 0);
-  near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
-  near(LineLyapunov_GetOmegaRef(), initialOmegaRef, 1e-6f);
-  /* Opposite branch clear with only T1/T5 still seeing line is too early. */
+  /* Cặp sensor bên -> sensor giữa tổng hợp -> cặp sensor bên: không dùng chéo lịch sử reference. */
+  if (FORK_ACQUIRED_TICKS > 1U)
+  {
+    seed_estimator(); pattern(0,0,1,0,0); tick();
+    cleared(); near(yaw(), 0, 1e-6f); assert(process.phase == FORK);
+    if (color == COLOR_SENSOR_RED) pattern(0,0,0,1,1);
+    else pattern(1,1,0,0,0);
+    tick(); assert(process.phase == FORK);
+    near(LineLyapunov_GetE3(), 0, 0);
+    near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
+    near(LineLyapunov_GetOmegaRef(), initialOmegaRef, 1e-6f);
+  }
+  /* Nhánh đối diện đã trắng nhưng chỉ T1/T5 còn thấy line thì vẫn quá sớm để handoff. */
   if (color == COLOR_SENSOR_RED) pattern(0,0,0,0,1);
   else pattern(1,0,0,0,0);
   for (int i=0; i<8; ++i) { tick(); assert(process.phase == FORK); }
-  /* T3 can confirm the handoff after five consecutive valid ticks. */
+  /* T3 xác nhận handoff khi đủ chuỗi mẫu hợp lệ theo cấu hình. */
   pattern(0,0,1,0,0);
-  for (int i=0; i<4; ++i) { tick(); assert(process.phase == FORK); }
+  for (unsigned i=1; i<FORK_ACQUIRED_TICKS; ++i) { tick(); assert(process.phase == FORK); }
   seed_estimator(); tick();
   assert(process.phase == RUN_TO_END);
   near(LineLyapunov_GetE3(), 0, 0);
   near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
   near(LineLyapunov_GetOmegaRef(),
-       (color == COLOR_SENSOR_RED ? 1.0f : -1.0f) * .70f, 1e-6f);
+       initialOmegaRef, 1e-6f);
   assert((color == COLOR_SENSOR_RED ? yaw() > 0 : yaw() < 0) &&
-         fabsf(yaw()) <= .60f + 1e-6f);
+         fabsf(yaw()) <= FORK_MAX_YAW_RAD_S + 1e-6f);
   assert(piResets == resets);
   for (int i=0; i<80; ++i) { tick(); assert(process.phase == RUN_TO_END); }
   near(LineLyapunov_GetOmegaRefRaw(), 0, 1e-6f);
-  near(LineLyapunov_GetOmegaRef(), 0, 1e-6f);
+  /* Curvature đo được trên line thẳng thay thế dần giá trị khởi tạo của nhánh rẽ. */
+  assert(LineLyapunov_HasOmegaRefEstimate());
+  float residual = LineLyapunov_GetOmegaRef();
+  assert(residual * initialOmegaRef > 0 && fabsf(residual) < fabsf(initialOmegaRef));
   LineLyapunov_Reset(); tick();
   near(LineLyapunov_GetOmegaRef(), 0, 1e-6f);
-  distance = process.forkDetectedDistanceMm + END_MIN_AFTER_FORK_MM;
   pattern(1,0,0,0,0); tick();
+  assert(process.phase == RUN_TO_END && process.endWhiteTicks == 0U);
+  float heldLeft = setLeft, heldRight = setRight;
+  unsigned calls = piCalls, drives = motorCalls;
+  pattern(0,0,0,0,0);
+  for (int i=0; i<4; ++i)
+  {
+    tick(); assert(process.phase == RUN_TO_END && !stopped); cleared();
+    assert(process.endWhiteTicks == (unsigned)i + 1U);
+    assert(piCalls == calls && motorCalls == drives);
+    near(setLeft, heldLeft, 0); near(setRight, heldRight, 0);
+  }
+  pattern(0,0,1,0,0); tick();
   assert(process.phase == RUN_TO_END && process.endWhiteTicks == 0U);
   pattern(0,0,0,0,0);
   for (int i=0; i<4; ++i)
   {
     tick(); assert(process.phase == RUN_TO_END && !stopped); cleared();
-    near((speed(setLeft)+speed(setRight))/2, .10f, 1e-6f);
-    near(yaw(), 0, 1e-6f);
   }
-  pattern(0,0,1,0,0); tick();
-  assert(process.phase == RUN_TO_END && process.endWhiteTicks == 0U);
-  pattern(0,0,0,0,0);
-  for (int i=0; i<7; ++i)
-  {
-    tick(); assert(process.phase == RUN_TO_END && !stopped); cleared();
-    near((speed(setLeft)+speed(setRight))/2, .10f, 1e-6f);
-    near(yaw(), 0, 1e-6f);
-  }
-  float whiteStart = process.endWhiteStartDistanceMm;
+  drives = motorCalls;
   tick();
-  assert(process.phase == END_ADVANCE && !stopped);
-  near(process.endAdvanceTargetMm, whiteStart + 150.0f, 1e-5f);
-  near((speed(setLeft)+speed(setRight))/2, .10f, 1e-6f);
-  near(yaw(), 0, 1e-6f);
-  adcOk = false; /* Once white is confirmed, line sensing is no longer used. */
-  for (int i=0; i<160 && process.phase == END_ADVANCE; ++i)
-  {
-    tick();
-    assert(!process.fault);
-    if (process.phase == END_ADVANCE) assert(!stopped);
-  }
-  assert(process.phase == STOP_END && stopped && !process.fault);
-  near(distance, process.endAdvanceTargetMm, 1.01f);
-  assert(strstr(tx, "END BOX STOP") != NULL);
+  assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
+  assert(strstr(tx, "WHITE PAUSE 5/5") != NULL);
+  float stopDistance = distance;
+  pattern(0,0,1,0,0);
+  for (int i=0; i<10; ++i) tick();
+  assert(process.phase == RUN_TO_END && !process.whitePaused && !stopped);
+  assert(motorCalls == drives + 10U && distance > stopDistance);
   cleared();
+}
+static void end_white_confirmation(void)
+{
+  /* Nhận kết thúc ở mọi quãng đường sau nhánh; bất kỳ mắt nào hết trắng đều reset. */
+  for (unsigned sensor = 0; sensor < LINE_SENSOR_COUNT; ++sensor)
+  {
+    setup(); tick(); Robot_EnterPhase(RUN_TO_END); distance = 0;
+    pattern(0,0,0,0,0);
+    for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
+    adc[sensor] = 1401; /* Tín hiệu 0.2005, vừa vượt ngưỡng trắng. */
+    tick(); assert(process.endWhiteTicks == 0U && process.phase == RUN_TO_END);
+    for (unsigned i=0; i<LINE_SENSOR_COUNT; ++i) adc[i] = 1400; /* Đúng biên 0.20. */
+    for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
+    tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused);
+  }
+  /* Thiếu line nhưng có một mắt chưa trắng: giữ PWM, không kết thúc nhiệm vụ. */
+  setup(); tick(); Robot_EnterPhase(RUN_TO_END); distance = 5000;
+  uint16_t white[] = {1000,1000,1000,1000,1000};
+  uint16_t black[] = {1020,1020,1020,1020,1020};
+  assert(LineError_SetCalibration(white, black));
+  pattern(0,0,0,0,0); adc[0] = 1005;
+  for (int i=0; i<10; ++i) tick();
+  assert(!stopped && process.phase == RUN_TO_END);
+  assert(process.endWhiteTicks == 0U && stopCalls == 0U);
 }
 static void failures(void)
 {
+  /* Chưa thấy line lần đầu: chỉ chờ, không phát PWM. */
+  setup(); pattern(0,0,0,0,0);
+  for (int i=0; i<100; ++i) tick();
+  assert(stopped && !process.distanceStarted && stopCalls == 0U && motorCalls == 0U);
+  pattern(0,0,1,0,0); tick();
+  assert(!stopped && process.distanceStarted);
+
   setup(); tick(); seed_estimator(); adcOk=false; tick();
-  assert(stopped && !process.fault); cleared();
+  assert(!stopped && stopCalls == 0U); cleared();
+  assert(strstr(lastWarning, "ADC READ FAIL; RETRY") != NULL);
+  unsigned calls = motorCalls;
+  float heldLeft = driveLeft, heldRight = driveRight;
+  for (int i=0; i<100; ++i) tick();
+  assert(motorCalls == calls && stopCalls == 0U);
+  near(driveLeft, heldLeft, 0); near(driveRight, heldRight, 0);
   adcOk=true; tick(); assert(!stopped); cleared();
   seed_estimator(); now+=20; controlTicks+=2; Robot_Task();
-  assert(stopped && !process.fault); cleared(); tick(); assert(!stopped);
-  seed_estimator(); unsigned calls=piCalls, resets=piResets;
-  pattern(0,0,0,0,0); tick(); tick();
-  assert(!stopped && piCalls==calls && piResets==resets); cleared();
-  tick(); assert(stopped && !process.fault && piResets==resets+1);
-  pattern(0,0,1,0,0); tick(); assert(!stopped); cleared();
-  measuredRight=NAN; tick(); assert(stopped && process.fault); cleared();
-  setup(); tick(); invalidPi=true; tick(); assert(stopped && process.fault); cleared();
-  setup(); tick(); Robot_EnterPhase(END_ADVANCE);
-  process.endAdvanceTargetMm = distance + 150.0f;
-  process.lastDistanceMm = distance;
-  process.lastEncoderMotionMs = now;
-  invalidPi = true; tick();
-  assert(stopped && process.fault && strstr(faultMessage, "END ADVANCE PI"));
-  setup(); tick(); Robot_EnterPhase(END_ADVANCE);
-  process.endAdvanceTargetMm = distance + 150.0f;
-  process.lastDistanceMm = distance;
-  process.lastEncoderMotionMs = now;
-  for (int i=0; i<50; ++i)
+  assert(!stopped && stopCalls == 0U);
+  near(lastPiPeriod, .02f, 1e-6f); cleared();
+  seed_estimator(); calls=piCalls;
+  pattern(0,0,0,0,0);
+  for (int i=0; i<100; ++i) tick();
+  assert(stopped && process.whitePaused && piCalls==calls && stopCalls == 1U); cleared();
+  pattern(0,0,1,0,0); tick(); assert(!stopped && !process.whitePaused); cleared();
+  setup(); tick();
+  measuredRight=NAN; tick();
+  assert(!stopped && stopCalls == 0U); cleared();
+  measuredRight=60; tick(); assert(!stopped);
+  setup(); tick(); heldLeft = driveLeft; heldRight = driveRight;
+  invalidPi=true; tick();
+  assert(!stopped && stopCalls == 0U); cleared();
+  near(driveLeft, heldLeft, 0); near(driveRight, heldRight, 0);
+  invalidPi=false; tick(); assert(!stopped);
+  setup(); tick();
+  Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
+  for (int i=0; i<4; ++i) { tick(); assert(process.endWhiteTicks == (unsigned)(i+1)); }
+  adcOk = false; tick(); assert(process.endWhiteTicks == 0U && !stopped);
+  adcOk = true;
+  for (int i=0; i<4; ++i) { tick(); assert(process.phase == RUN_TO_END); }
+  tick(); assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
+  setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
+  for (int i=0; i<4; ++i) tick();
+  now += 20; controlTicks += 2; Robot_Task();
+  assert(process.endWhiteTicks == 1U && !stopped && process.phase == RUN_TO_END);
+  for (int i=0; i<3; ++i) { tick(); assert(process.phase == RUN_TO_END); }
+  tick(); assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
+  setup(); tick(); seed_estimator(); now+=100; Robot_Task();
+  assert(!stopped && stopCalls == 0U); cleared();
+  tick(); assert(!stopped);
+
+  /* Không còn watchdog dừng vì encoder không tiến trong 500 ms. */
+  setup(); tick(); measuredLeft = measuredRight = 0;
+  for (int i=0; i<100; ++i)
   {
     now += 10; HAL_TIM_PeriodElapsedCallback(&htim2); Robot_Task();
   }
-  assert(stopped && process.fault && strstr(faultMessage, "END ADVANCE ENCODER STALL"));
-  setup(); tick(); distance = 1800.0f; process.forkDetectedDistanceMm = 0.0f;
-  Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
-  for (int i=0; i<4; ++i) { tick(); assert(process.endWhiteTicks == (unsigned)(i+1)); }
-  adcOk = false; tick(); assert(process.endWhiteTicks == 0U && stopped);
-  adcOk = true;
-  for (int i=0; i<7; ++i) { tick(); assert(process.phase == RUN_TO_END); }
-  tick(); assert(process.phase == END_ADVANCE);
-  setup(); tick(); seed_estimator(); now+=100; Robot_Task();
-  assert(stopped && process.fault); cleared();
+  assert(!stopped && stopCalls == 0U);
   for (int i=0; i<2; ++i)
   {
     setup(); tick(); process.cargoColor=COLOR_SENSOR_RED; Robot_EnterPhase(FORK);
     seed_estimator();
     if (i==0)
     {
-      pattern(0,0,0,0,0); tick(); tick(); tick();
-      assert(strstr(faultMessage, "FORK LINE LOST"));
+      pattern(0,0,0,0,0);
+      for (int j=0; j<100; ++j) tick();
+      assert(stopped && process.whitePaused && stopCalls == 1U);
     }
     else
     {
       pattern(1,1,0,1,1); now+=12000U; tick();
-      assert(strstr(faultMessage, "FORK TIMEOUT"));
     }
-    assert(stopped && process.fault); cleared();
+    assert(process.phase == FORK);
+    if (i == 1) assert(!stopped && stopCalls == 0U);
   }
+
+  /* Điều kiện trắng cuối đường vẫn có ưu tiên khi RPM không hợp lệ. */
+  setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
+  measuredRight = NAN;
+  for (int i=0; i<4; ++i) { tick(); assert(!stopped); }
+  tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused && stopCalls == 1U);
+
+  /* Lỗi ADC ngắt chuỗi xác nhận nhánh, nhưng không ngắt lệnh motor. */
+  setup(); tick(); process.cargoColor = COLOR_SENSOR_RED;
+  Robot_EnterPhase(FORK); pattern(0,0,0,1,0);
+  for (unsigned i=1; i<FORK_ACQUIRED_TICKS; ++i) tick();
+  assert(process.phase == FORK);
+  adcOk = false; tick(); assert(!stopped && stopCalls == 0U);
+  adcOk = true;
+  for (unsigned i=1; i<FORK_ACQUIRED_TICKS; ++i) tick();
+  assert(process.phase == FORK);
+  tick(); assert(process.phase == RUN_TO_END && !stopped);
 }
+#endif
 static void telemetry(void)
 {
   setup();
-  uint16_t values[] = {4095,4095,4095,4095,4095};
-  unsigned initial=txCount, controlFrames=0, adcFrames=0;
+  process.phase = RUN_TO_END;
+  process.cargoColor = COLOR_SENSOR_BLUE;
+  process.colorStreak = 10U;
+  process.colorSampleValid = true;
+  process.lastColorSample = (ColorSensorSample){.red=1234,.green=5678,.blue=65535,.clear=40000};
+  uint16_t values[] = {1000,2000,3000,4000,4095};
+  unsigned initial=txCount;
   for (int i=0; i<10; ++i)
   {
     now += 100;
-    Robot_LogStatus("FORK_BLUE", values, -.03f, 333, 333, -9999, 9999, -4);
-    assert(txCount==initial+(unsigned)i+1 && txLength<80);
-    if (strncmp(tx, "C ", 2)==0)
-    {
-      char state[16]; int e2,e3,raw,wr,w,sl,sr,ml,mr;
-      assert(sscanf(tx, "C %15s %d %d %d %d %d %d,%d %d,%d",
-                    state,&e2,&e3,&raw,&wr,&w,&sl,&sr,&ml,&mr)==10);
-      assert(strcmp(state,"FORK_BLUE")==0 && e2==-300 && e3==0 && raw==0 && wr==0);
-      assert(w==-4000 && sl==333 && sr==333 && ml==-9999 && mr==9999);
-      ++controlFrames;
-    }
-    else { assert(strstr(tx,"A=") && strstr(tx,"E2=")); ++adcFrames; }
-    Robot_LogStatus("FORK_BLUE", values, 0, 0, 0, 0, 0, 0);
-    assert(txCount==initial+(unsigned)i+1);
+    Robot_LogStatus("RUN_TO_END", values, -.0149f, true);
+    assert(txCount == initial+(unsigned)i+1U && txLength<=103U);
+    assert(strstr(tx, "1000 2000 3000 4000 4095 ||| RUN_TO_END"));
+    assert(strstr(tx, "-14.9 |||  1234  5678 65535 40000 BLUE 10/10"));
+    assert(!strstr(tx, "RPM") && !strstr(tx, "PWM") && !strstr(tx, "WR="));
+    Robot_LogStatus("RUN_TO_END", values, 0, true);
+    assert(txCount == initial+(unsigned)i+1U);
   }
-  assert(controlFrames==9 && adcFrames==1);
+  /* Không biến mẫu thiếu thành e2=0; kiểm tra giới hạn frame và tràn timestamp. */
+  now = UINT32_MAX - 10U;
+  process.colorSampleValid = false;
+  process.whitePaused = true;
+  Robot_LogStatus("RUN_TO_END", NULL, -.9999f, false);
+  assert(txLength<=103U && strstr(tx, "4294967285 |||  ---  ---  ---  ---  ---"));
+  assert(strstr(tx, "WHITE_PAUSE    --- |||   ---   ---   ---   ---"));
+  now += 100U;
+  process.whitePaused = false;
+  Robot_LogStatus("RUN_TO_END", values, .0005f, true);
+  assert(strstr(tx, "89 |||") && strstr(tx, "+0.5 |||"));
+  now += 100U;
+  Robot_LogStatus("RUN_TO_END", values, NAN, true);
+  assert(strstr(tx, "RUN_TO_END     --- |||"));
+  /* Worst-case số liệu màu 16-bit vẫn truyền dưới một chu kỳ 10 ms ở 115200. */
+  now=UINT32_MAX;
+  process.colorSampleValid=true;
+  process.lastColorSample=(ColorSensorSample){65535,65535,65535,65535};
+  Robot_LogStatus("RUN_TO_LOAD", values, -.9999f, true);
+  assert(txLength<=103U && txLength*10.0f/115200.0f < CONTROL_PERIOD_S);
+  printf("UART SAMPLE: %s", tx);
+}
+static void automatic_resume(void)
+{
+  const RobotPhase phases[] = {RUN_TO_LOAD, RUN_TO_FORK, FORK, RUN_TO_END};
+  for (unsigned i=0; i<sizeof(phases)/sizeof(phases[0]); ++i)
+  {
+    for (int cargo=0; cargo<2; ++cargo)
+    {
+      setup(); tick();
+      ColorSensorColor color = cargo ? COLOR_SENSOR_BLUE : COLOR_SENSOR_RED;
+      process.cargoColor = color;
+      process.phase = phases[i];
+      seed_estimator();
+      pattern(0,0,0,0,0);
+      for (int j=0; j<4; ++j) { tick(); assert(!stopped); }
+      tick();
+      assert(stopped && process.whitePaused && process.phase == phases[i]);
+      assert(stopCalls == 1U && process.cargoColor == color);
+      cleared();
+      unsigned drives = motorCalls;
+      for (int j=0; j<100; ++j) tick();
+      assert(stopped && motorCalls == drives && stopCalls == 1U);
+      /* ADC lỗi hoặc RPM không hợp lệ không được tự mở dừng trắng. */
+      pattern(0,0,1,0,0); adcOk=false; tick(); adcOk=true;
+      assert(stopped && process.whitePaused);
+      measuredRight=NAN; tick(); assert(stopped && process.whitePaused);
+      measuredRight=60; tick();
+      assert(!stopped && !process.whitePaused);
+      assert(process.cargoColor == color && colorReads == 0U);
+      assert(process.phase == (phases[i] == FORK ? RUN_TO_END : phases[i]));
+      near(LineLyapunov_GetOmegaRef(), 0, 0);
+      near(yaw(), 0, 1e-6f); /* Không mang curvature/offset nhánh qua lần đặt lại. */
+      tick(); assert(motorCalls == drives+2U);
+      /* Có thể dừng/chạy lại nhiều lần, không cần UART hoặc reset MCU. */
+      pattern(0,0,0,0,0);
+      for (int j=0; j<5; ++j) tick();
+      assert(stopped && process.whitePaused && stopCalls == 2U);
+      pattern(0,0,1,0,0); tick();
+      assert(!stopped && !process.whitePaused && motorCalls == drives+3U);
+    }
+  }
+  /* Trắng rồi đặt lại ngay vạch tải hàng vẫn phải thực hiện đọc màu. */
+  setup(); tick(); pattern(0,0,0,0,0);
+  for (int j=0; j<5; ++j) tick();
+  pattern(0,1,1,1,0); confirm_load();
+  assert(stopped && !process.whitePaused && process.phase == STOP_LOAD);
+}
+static void color_init_retry(void)
+{
+  setup(); tick(); pattern(0,1,1,1,0); confirm_load();
+  measuredLeft = measuredRight = 0;
+  colorInitResult = COLOR_SENSOR_NO_DEVICE;
+  for (int i=0; i<15; ++i) tick();
+  assert(process.phase == STOP_LOAD && stopped && colorInitCalls == 1U);
+  for (int i=0; i<99; ++i) tick();
+  assert(process.phase == STOP_LOAD && colorInitCalls == 1U);
+  colorInitResult = COLOR_SENSOR_OK;
+  tick();
+  assert(process.phase == READ_COLOR && stopped && colorInitCalls == 2U);
+  sampleColor = COLOR_SENSOR_RED;
+  for (int i=0; i<10; ++i) { now+=120; Robot_Task(); }
+  tick();
+  assert(process.phase == RUN_TO_FORK && !stopped);
 }
 int main(void)
 {
-  allocation(); fork_inner_capture();
+#ifndef ROBOT_UART_TEST_ONLY
+  allocation(); fork_inner_capture(); load_marker(); load_marker_noise(); end_white_confirmation();
   mission(COLOR_SENSOR_RED); mission(COLOR_SENSOR_BLUE);
-  failures(); telemetry();
-  puts("PASS: 20301 wheel allocations, load/color/resume, both forks and synthetic handoffs, 150mm end advance, line loss, ADC/tick/PI faults, throttled telemetry");
+  failures();
+#endif
+  telemetry(); load_area_telemetry(); automatic_resume(); color_init_retry();
+  puts("PASS: readable UART table, missing data, saved colour, timing bounds, load/colour and white pause/resume");
 }

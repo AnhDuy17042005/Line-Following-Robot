@@ -18,7 +18,7 @@ bool LineError_Calculate(const uint16_t values[LINE_SENSOR_COUNT],
                          float *errorMeters);
 bool LineError_SetCalibration(const uint16_t white[LINE_SENSOR_COUNT],
                               const uint16_t black[LINE_SENSOR_COUNT]);
-/* Shared calibrated sensor helpers used by the fork navigation module. */
+/* Các hàm hỗ trợ sensor đã calibration, dùng chung cho module điều hướng nhánh rẽ. */
 bool LineError_GetSignals(const uint16_t values[LINE_SENSOR_COUNT],
                           float signals[LINE_SENSOR_COUNT]);
 bool LineError_CalculateRange(const uint16_t values[LINE_SENSOR_COUNT],
@@ -28,13 +28,16 @@ bool LineError_CalculateRange(const uint16_t values[LINE_SENSOR_COUNT],
 void ForkNavigation_Reset(void);
 bool ForkNavigation_PatternConfirmed(const uint16_t values[LINE_SENSOR_COUNT]);
 void ForkNavigation_Begin(void);
-/* A true result may be a synthetic T3 handoff: only feed samples marked
-   estimatorSampleValid into the estimator; reset history otherwise. */
+/* Selection remains active after acquisition until Reset(). */
+bool ForkNavigation_IsActive(void);
+/* Mẫu thiếu/trễ không được nối hai chuỗi xác nhận nhánh thành một. */
+void ForkNavigation_InvalidateSample(void);
+/* A successful result is a real, centre-referenced group measurement
+   in metres (LEFT positive), including when only T3 sees the line. */
 bool ForkNavigation_Calculate(const uint16_t values[LINE_SENSOR_COUNT],
                               bool turnLeft, float *errorMeters,
                               bool *selectedSideSeen, bool *branchAcquired,
                               bool *estimatorSampleValid);
-bool ForkNavigation_TimedOut(uint32_t elapsedMs);
 bool ForkNavigation_AdvanceAcquisition(bool selectedSideSeen,
                                        bool branchAcquired);
 float ForkNavigation_SpeedMps(void);
@@ -48,21 +51,22 @@ float ForkNavigation_UpdateExitYaw(float errorMeters, bool turnLeft,
                                    float rightRpm, float periodSeconds);
 
 void LineLyapunov_Reset(void);
-/* Invalid inputs/computation reset history and return NAN; caller must stop. */
+/* Input/phép tính không hợp lệ reset lịch sử và trả NAN; bên gọi bỏ lệnh mới. */
 float LineLyapunov_Update(float errorMeters, float speedRefMps,
                           float leftRpm, float rightRpm, float periodSeconds);
-/* Use the initial reference only until the distance-gated curvature window
-   has enough samples; normal line following passes zero through Update. */
+/* Chỉ dùng reference ban đầu đến khi cửa sổ curvature cập nhật theo quãng đường
+   có đủ mẫu, sau đó chuyển dần sang curvature đo được với tau = 0.31 s;
+   khi bám line thông thường, truyền giá trị 0 qua Update. */
 float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
                                              float speedRefMps,
                                              float leftRpm, float rightRpm,
                                              float periodSeconds,
                                              float initialOmegaRef);
 float LineLyapunov_GetE3(void);
-/* Filtered/bounded feedforward used by the control law. */
+/* Feedforward đã lọc/giới hạn, được dùng trong luật điều khiển. */
 float LineLyapunov_GetOmegaRef(void);
 bool LineLyapunov_HasOmegaRefEstimate(void);
-/* Unfiltered equation (6.20), for diagnosing estimator noise. */
+/* Giá trị chưa lọc theo phương trình (6.20), dùng để chẩn đoán nhiễu của estimator. */
 float LineLyapunov_GetOmegaRefRaw(void);
 
 void SpeedPi_Reset(void);

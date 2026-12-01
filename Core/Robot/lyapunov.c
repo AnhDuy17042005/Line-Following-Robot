@@ -2,44 +2,47 @@
 
 #include <math.h>
 
-/* ---------------- Parameters ---------------- */
+/* ---------------- Tham số ---------------- */
 #define LYAP_PI 3.14159265f
 #define LYAP_ZETA 0.69f
-#define LYAP_WN_RAD_S 1.13f
-#define LYAP_TUNING_SPEED_MPS 0.25f
+#define LYAP_TP_S 1.1f
 
-/* e3 estimator: update only after sufficient travel: ds_min = 12 mm */
+/* Estimator e3: chỉ cập nhật khi đã di chuyển đủ quãng đường*/
 #define LYAP_DS_MIN_M 0.012f
 
-/* Sliding window for the wR estimator: N = 8 */
-#define LYAP_WR_WINDOW 8U
+/* Cửa sổ trượt cho estimator wR: N */
+#define LYAP_WR_WINDOW 1U
 
-/* Limit |d*wR/vR| to keep e3* < pi/2 */
+/* Bộ lọc low-pass bậc nhất sau cửa sổ curvature, Mục 6.2.2 (6.20). */
+#define LYAP_WR_FILTER_TAU_S 0.2f
+
+/* Giới hạn |d*wR/vR| để giữ e3* < pi/2 */
 #define LYAP_SIN_E3_STAR_MAX 0.99f
 
-/* Minimum Vr used to calculate gain k1 (avoids division by zero) [m/s] */
+/* Vr nhỏ nhất dùng để tính gain k1 (tránh chia cho 0) [m/s] */
 #define LYAP_VREF_MIN_MPS 0.05f
 
-/* Saturation limit for w [rad/s] to protect the actuators */
+/* Giới hạn saturation cho w [rad/s] để bảo vệ cơ cấu chấp hành */
 #define LYAP_OMEGA_MAX_RAD_S 4.0f
 
-/* ---------------- State ---------------- */
+/* ---------------- Trạng thái ---------------- */
 #define LYAP_WIN_SIZE (LYAP_WR_WINDOW + 1U)
 
 typedef struct
 {
   bool initialized;
-  float time;          /* elapsed time since reset [s] */
-  float thetaC;        /* accumulated robot heading from encoders [rad] */
-  float sinceDs;       /* accumulated distance since the previous e3 update [m] */
-  float refE2;         /* e2 at the previous e3 update [m] */
-  float refThetaC;     /* thetaC at the previous e3 update [rad] */
-  float refTime;       /* time of the previous e3 update [s] */
-  float e3;            /* estimated e3 [rad] */
-  float sinE3;         /* estimated sin(e3) */
-  float omegaRefRaw;   /* unfiltered (6.20), diagnostics only */
-  float omegaRef;      /* reference actually used by the controller [rad/s] */
-  bool omegaRefReady;  /* true once the curvature window produces a sample */
+  float time;          /* thời gian đã trôi qua kể từ reset [s] */
+  float thetaC;        /* góc hướng robot tích lũy từ encoder [rad] */
+  float sinceDs;       /* quãng đường tích lũy kể từ lần cập nhật e3 trước [m] */
+  float refE2;         /* e2 tại lần cập nhật e3 trước [m] */
+  float refThetaC;     /* thetaC tại lần cập nhật e3 trước [rad] */
+  float refTime;       /* thời điểm cập nhật e3 trước [s] */
+  float e3;            /* e3 ước lượng [rad] */
+  float sinE3;         /* sin(e3) ước lượng */
+  float omegaRefRaw;   /* giá trị chưa lọc theo (6.20), chỉ dùng để chẩn đoán */
+  float omegaRefFiltered; /* trạng thái low-pass trước khi áp dụng giới hạn cân bằng [rad/s] */
+  float omegaRef;      /* reference thực tế được controller sử dụng [rad/s] */
+  bool omegaRefReady;  /* bằng true khi cửa sổ curvature đã tạo ra một mẫu */
   float phi[LYAP_WIN_SIZE];
   float tBar[LYAP_WIN_SIZE];
   uint8_t head;
@@ -65,21 +68,22 @@ void LineLyapunov_Reset(void)
   lyap.e3          = 0.0f;
   lyap.sinE3       = 0.0f;
   lyap.omegaRefRaw = 0.0f;
+  lyap.omegaRefFiltered = 0.0f;
   lyap.omegaRef    = 0.0f;
   lyap.omegaRefReady = false;
   lyap.head        = 0U;
   lyap.count       = 0U;
 }
 
-/* A finite saturated command must never conceal invalid arithmetic. */
+/* Lệnh hữu hạn sau saturation không được che giấu phép tính không hợp lệ. */
 static float Lyap_Invalid(void)
 {
   LineLyapunov_Reset();
   return NAN;
 }
 
-/* Add phi_k and t_k to the window and update wR using (6.20). */
-static void Lyap_PushPhi(float phi, float tBar)
+/* Thêm phi_k và t_k vào cửa sổ rồi cập nhật wR theo (6.20). */
+static void Lyap_PushPhi(float phi, float tBar, float periodSeconds)
 {
   lyap.phi[lyap.head] = phi;
   lyap.tBar[lyap.head] = tBar;
@@ -90,26 +94,30 @@ static void Lyap_PushPhi(float phi, float tBar)
   }
   if (lyap.count < LYAP_WIN_SIZE)
   {
-    return; /* fewer than N + 1 samples: keep wR = 0 */
+    return; /* chưa đủ N + 1 mẫu: giữ reference khởi động */
   }
 
-  /* Full window: head points to the oldest sample (k - N), head - 1 to the newest (k). */
+  /* Cửa sổ đầy: head trỏ tới mẫu cũ nhất (k - N), head - 1 trỏ tới mẫu mới nhất (k). */
   uint8_t oldest = lyap.head;
   uint8_t newest = (uint8_t)((lyap.head + LYAP_WIN_SIZE - 1U) % LYAP_WIN_SIZE);
   float dt = lyap.tBar[newest] - lyap.tBar[oldest];
   if (dt > 1.0e-4f)
   {
     lyap.omegaRefRaw = (lyap.phi[newest] - lyap.phi[oldest]) / dt;
+    /* Ts là sampling time của controller, không phải độ dài cửa sổ hay thời gian đoạn đường.
+       Không có mẫu e3/phi mới thì không cập nhật bộ lọc, theo quy định trong (6.20). */
+    lyap.omegaRefFiltered += (periodSeconds / LYAP_WR_FILTER_TAU_S) *
+                             (lyap.omegaRefRaw - lyap.omegaRefFiltered);
     lyap.omegaRefReady = true;
   }
 }
 
 /*
- * errorMeters  : e2 from the line sensor [m] (same sign as the PD controller)
- * speedRefMps  : reference linear velocity vR [m/s] (baseSpeed in main.c)
- * leftRpm/rightRpm : measured wheel speeds [rpm] (from Motor_ReadSpeed)
- * periodSeconds: control period [s]
- * Returns w [rad/s].
+ * errorMeters  : e2 từ line sensor [m] (cùng dấu với PD controller)
+ * speedRefMps  : vận tốc tuyến tính reference vR [m/s] (baseSpeed trong main.c)
+ * leftRpm/rightRpm : vận tốc bánh xe đo được [rpm] (từ Motor_ReadSpeed)
+ * periodSeconds: sampling time của controller [s]
+ * Trả về w [rad/s].
  */
 float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
                                              float speedRefMps,
@@ -117,7 +125,8 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
                                              float periodSeconds,
                                              float initialOmegaRef)
 {
-  if (!isfinite(errorMeters) || !isfinite(speedRefMps) || speedRefMps < 0.0f ||
+  if (!isfinite(LYAP_TP_S) || LYAP_TP_S <= 0.0f ||
+      !isfinite(errorMeters) || !isfinite(speedRefMps) || speedRefMps < 0.0f ||
       !isfinite(leftRpm) || !isfinite(rightRpm) ||
       !isfinite(periodSeconds) || periodSeconds <= 0.0f ||
       !isfinite(initialOmegaRef))
@@ -130,7 +139,7 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
   float vLeft = leftRpm * wheelCircumference / 60.0f;   /* m/s */
   float vRight = rightRpm * wheelCircumference / 60.0f; /* m/s */
 
-  /* ds = r(dthR + dthL)/2, dthC = r(dthR - dthL)/b, integrated from wheel rpm */
+  /* ds = r(dthR + dthL)/2, dthC = r(dthR - dthL)/b, tích phân từ RPM bánh xe */
   float ds = 0.5f * (vLeft + vRight) * periodSeconds;
   float dThetaC = (vRight - vLeft) / WHEEL_SPACING_M * periodSeconds;
 
@@ -141,7 +150,7 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
 
   if (!lyap.initialized)
   {
-    /* First sample after reset: set references; e3 and wR are not yet available. */
+    /* Mẫu đầu tiên sau reset: đặt các reference; chưa có e3 và wR. */
     lyap.initialized = true;
     lyap.refE2 = errorMeters;
     lyap.refThetaC = 0.0f;
@@ -159,7 +168,16 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
     return Lyap_Invalid();
   }
 
-  /* update e3 only after the robot has traveled >= 12 mm */
+  /* Khởi tạo từ reference của nhánh rẽ trong giai đoạn chờ đủ mẫu để giá trị
+     ước lượng đầu tiên chuyển tiếp từ reference đó. Bám line thông thường bắt đầu từ 0. */
+  float maxOmegaRef = LYAP_SIN_E3_STAR_MAX * vRef / LINE_SENSOR_D_M;
+  if (!lyap.omegaRefReady)
+  {
+    lyap.omegaRefFiltered = Lyap_Clamp(initialOmegaRef,
+                                      -maxOmegaRef, maxOmegaRef);
+  }
+
+  /* chỉ cập nhật e3 sau khi robot đã di chuyển >= 12 mm */
   if (lyap.sinceDs >= LYAP_DS_MIN_M)
   {
     float dE2 = errorMeters - lyap.refE2;
@@ -173,14 +191,14 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
     lyap.sinE3 = sinE3;
     lyap.e3 = asinf(sinE3);
 
-    /* phi = average thetaC over the segment + e3; t is the segment midpoint time */
+    /* phi = thetaC trung bình trên đoạn đường + e3; t là thời điểm giữa đoạn đường */
     float phi = 0.5f * (lyap.thetaC + lyap.refThetaC) + lyap.e3;
     float tBar = 0.5f * (lyap.time + lyap.refTime);
     if (!isfinite(phi) || !isfinite(tBar))
     {
       return Lyap_Invalid();
     }
-    Lyap_PushPhi(phi, tBar);
+    Lyap_PushPhi(phi, tBar, periodSeconds);
 
     lyap.refE2 = errorMeters;
     lyap.refThetaC = lyap.thetaC;
@@ -188,18 +206,16 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
     lyap.sinceDs = 0.0f;
   }
 
-  /* Keep the feedforward and e3* consistent with the same admissible
-     equilibrium. Previously only asin's argument was limited, while an
-     impossible raw omegaRef could still dominate the yaw command. */
-  if (!isfinite(lyap.omegaRefRaw))
+  /* Giữ feedforward và e3* nhất quán với cùng một trạng thái cân bằng khả thi.
+     Trước đây chỉ đối số của asin bị giới hạn, trong khi omegaRef thô không
+     khả thi vẫn có thể chi phối lệnh yaw. */
+  if (!isfinite(lyap.omegaRefRaw) || !isfinite(lyap.omegaRefFiltered))
   {
     return Lyap_Invalid();
   }
-  float maxOmegaRef = LYAP_SIN_E3_STAR_MAX * vRef / LINE_SENSOR_D_M;
-  /* A fork supplies signed curvature only until the first real window
-     estimate. The regular follower supplies zero and keeps its old behavior. */
-  lyap.omegaRef = Lyap_Clamp(lyap.omegaRefReady ? lyap.omegaRefRaw :
-                             initialOmegaRef, -maxOmegaRef, maxOmegaRef);
+  /* Giới hạn reference đã lọc cho cả feedforward và e3*. */
+  lyap.omegaRef = Lyap_Clamp(lyap.omegaRefFiltered,
+                             -maxOmegaRef, maxOmegaRef);
   float sinE3Star = LINE_SENSOR_D_M * lyap.omegaRef / vRef;
   if (!isfinite(sinE3Star))
   {
@@ -209,8 +225,8 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
                         -LYAP_SIN_E3_STAR_MAX, LYAP_SIN_E3_STAR_MAX);
   float e3Star = asinf(sinE3Star);
 
-  /* gains based on the current vR */
-  float wn = LYAP_WN_RAD_S * fminf(1.0f, vRef / LYAP_TUNING_SPEED_MPS);
+  /* Tần số tự nhiên tính từ peak time, Mục 6.2.5 của report. */
+  const float wn = LYAP_PI / (LYAP_TP_S * sqrtf(1.0f - LYAP_ZETA * LYAP_ZETA));
   float k1 = (wn * wn) / (vRef * vRef);
   float k2 = 2.0f * LYAP_ZETA * wn;
 
@@ -233,7 +249,7 @@ float LineLyapunov_Update(float errorMeters, float speedRefMps,
                                                 periodSeconds, 0.0f);
 }
 
-/* Optional accessors for logging/tuning */
+/* Các hàm đọc giá trị tùy chọn phục vụ logging/tuning */
 float LineLyapunov_GetE3(void)
 {
   return lyap.e3;

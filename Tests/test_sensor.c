@@ -97,7 +97,7 @@ void TestColor_Init(void)
   uint8_t id = 0U;
   char line[64];
 
-  /* Keep both motors in standby while running this sensor-only test. */
+  /* Giữ cả hai motor ở standby khi chạy bài test chỉ dành cho sensor này. */
   HAL_GPIO_WritePin(STBY_GPIO_Port, STBY_Pin, GPIO_PIN_RESET);
   sensor_ready = 0U;
 
@@ -150,7 +150,7 @@ void TestColor_Task(void)
   ColorSensorSample sample;
   char line[112];
 
-  /* Heartbeat: if the LED toggles, the application reached its main loop. */
+  /* Heartbeat: LED nhấp nháy cho biết chương trình đã vào vòng lặp chính. */
   HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
 
   if (sensor_ready == 0U)

@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* TCS34725/TCS34727: HAL expects the 7-bit I2C address shifted left. */
+/* TCS34725/TCS34727: HAL yêu cầu địa chỉ I2C 7 bit được dịch trái. */
 #define TCS_ADDR            (0x29U << 1)
 #define TCS_CMD             0x80U
 #define TCS_AUTO_INCREMENT  0x20U
@@ -73,20 +73,20 @@ ColorSensorStatus ColorSensor_Init(uint8_t *deviceId)
     return COLOR_SENSOR_UNSUPPORTED_ID;
   }
 
-  /* 0xD5 = 42 * 2.4 ms (~101 ms); CONTROL=1 gives 4x gain. */
+  /* 0xD5 = 42 * 2.4 ms (~101 ms); CONTROL=1 đặt gain 4x. */
   if (Tcs_Write(TCS_REG_ATIME, 0xD5U) != HAL_OK ||
       Tcs_Write(TCS_REG_CONTROL, 0x01U) != HAL_OK ||
       Tcs_Write(TCS_REG_ENABLE, TCS_PON) != HAL_OK)
   {
     return COLOR_SENSOR_CONFIG_ERROR;
   }
-  HAL_Delay(3U); /* Oscillator start after PON. */
+  HAL_Delay(3U); /* Khởi động oscillator sau khi bật PON. */
   if (Tcs_Write(TCS_REG_ENABLE, TCS_PON | TCS_AEN) != HAL_OK)
   {
     return COLOR_SENSOR_ENABLE_ERROR;
   }
 
-  HAL_Delay(110U); /* Wait for the first complete integration. */
+  HAL_Delay(110U); /* Chờ lần tích phân đầu tiên hoàn tất. */
   initialized = true;
   return COLOR_SENSOR_OK;
 }
@@ -113,7 +113,7 @@ ColorSensorStatus ColorSensor_Read(ColorSensorSample *sample)
     return COLOR_SENSOR_NOT_READY;
   }
 
-  /* One auto-increment transfer reads C, R, G, B as little-endian words. */
+  /* Một lần truyền auto-increment đọc C, R, G, B dưới dạng word little-endian. */
   if (HAL_I2C_Mem_Read(&hi2c1, TCS_ADDR,
                        TCS_CMD | TCS_AUTO_INCREMENT | TCS_REG_CDATA,
                        I2C_MEMADD_SIZE_8BIT, raw, sizeof(raw),

@@ -9,13 +9,20 @@
 #define CAL_PAGE_B 0x0800FC00UL
 #define CAL_FIRMWARE_END CAL_PAGE_A
 #define CAL_MAGIC 0x4C494E45UL
-#define CAL_FORMAT_VERSION 1UL
+#define CAL_FORMAT_VERSION 2UL /* Two-surface data; reject old sweep records. */
 #define CAL_COMMITTED 0xA55AU
-#define CAL_DURATION_MS 10000U
-#define CAL_SAMPLE_INTERVAL_MS 2U
-#define CAL_LED_INTERVAL_MS 250U
+/* Two stationary surfaces, as in the reference AGV calibration. */
+#define CAL_SAMPLE_INTERVAL_MS 50U
+#define CAL_SAMPLE_AVERAGES 36U
+#define CAL_STABLE_SAMPLES 200U
+#define CAL_STABLE_RANGE 50U
+
+#define CAL_MIN_SPAN 25U
+#define CAL_SURFACE_TIMEOUT_MS 30000U
+#define CAL_INITIAL_SETTLE_MS 150U
+#define CAL_WHITE_LED_INTERVAL_MS 350U
+#define CAL_BLACK_LED_INTERVAL_MS 120U
 #define CAL_PROGRESS_INTERVAL_MS 1000U
-#define CAL_GROUP_SAMPLES 10U
 
 typedef struct
 {
@@ -40,12 +47,19 @@ static uint32_t startMs;
 static uint32_t nextSampleMs;
 static uint32_t lastLedMs;
 static uint32_t lastProgressMs;
-static uint16_t groupMin[LINE_SENSOR_COUNT];
-static uint16_t groupMax[LINE_SENSOR_COUNT];
+typedef enum
+{
+  CAL_SURFACE_WHITE,
+  CAL_SURFACE_BLACK
+} CalibrationSurface;
+
+static CalibrationSurface surface;
+static uint32_t stableSum[LINE_SENSOR_COUNT];
+static uint16_t stableMin[LINE_SENSOR_COUNT];
+static uint16_t stableMax[LINE_SENSOR_COUNT];
+static uint16_t stableCount;
 static uint16_t calLow[LINE_SENSOR_COUNT];
 static uint16_t calHigh[LINE_SENSOR_COUNT];
-static uint8_t groupCount;
-static uint16_t completedGroups;
 static CalibrationStatus status;
 
 extern UART_HandleTypeDef huart3;
@@ -55,8 +69,9 @@ static void Calibration_PrintValues(const char *label)
   uint32_t validSensors = 0U;
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    if (calLow[index] <= 4095U && calHigh[index] <= 4095U &&
-        calHigh[index] >= calLow[index] + 20U)
+    if (calLow[index] > 0U && calLow[index] < 4095U &&
+        calHigh[index] > 0U && calHigh[index] < 4095U &&
+        calHigh[index] >= calLow[index] + CAL_MIN_SPAN)
     {
       ++validSensors;
     }
@@ -95,8 +110,9 @@ static bool Calibration_ValuesValid(const CalibrationRecord *record)
 {
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    if (record->white[index] > 4095U || record->black[index] > 4095U ||
-        record->black[index] < record->white[index] + 20U)
+    if (record->white[index] == 0U || record->white[index] >= 4095U ||
+        record->black[index] == 0U || record->black[index] >= 4095U ||
+        record->black[index] < record->white[index] + CAL_MIN_SPAN)
     {
       return false;
     }
@@ -180,14 +196,80 @@ static bool Calibration_Save(void)
          ((const CalibrationRecord *)targetAddress)->firmwareCrc == firmwareCrc;
 }
 
-static void Calibration_ResetGroup(void)
+static void Calibration_Print(const char *message)
 {
-  groupCount = 0U;
+  (void)HAL_UART_Transmit(&huart3, (uint8_t *)message,
+                          (uint16_t)strlen(message), 20U);
+}
+
+static const char *Calibration_SurfaceName(void)
+{
+  return surface == CAL_SURFACE_WHITE ? "WHITE" : "BLACK";
+}
+
+static void Calibration_ResetWindow(void)
+{
+  stableCount = 0U;
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    groupMin[index] = UINT16_MAX;
-    groupMax[index] = 0U;
+    stableSum[index] = 0U;
+    stableMin[index] = UINT16_MAX;
+    stableMax[index] = 0U;
   }
+}
+
+static void Calibration_BeginSurface(CalibrationSurface nextSurface)
+{
+  surface = nextSurface;
+  Calibration_ResetWindow();
+  startMs = HAL_GetTick();
+  nextSampleMs = startMs + (surface == CAL_SURFACE_WHITE ?
+                            CAL_INITIAL_SETTLE_MS : 0U);
+  lastLedMs = startMs;
+  lastProgressMs = startMs;
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+  Calibration_Print(surface == CAL_SURFACE_WHITE ?
+      "CAL WHITE: ALL 5 ON WHITE, RUNNING HEIGHT; HOLD STILL; LED SLOW\r\n" :
+      "CAL BLACK: COVER ALL 5 WITH WIDE BLACK PATCH; HOLD STILL; LED FAST\r\n");
+}
+
+/* Average fresh scans only during calibration, without changing the ADC
+ * driver or the measurements used by the running robot. A failed/railed
+ * scan invalidates the entire candidate window, not just its counter. */
+static bool Calibration_ReadAveraged(uint16_t values[LINE_SENSOR_COUNT])
+{
+  uint32_t sum[LINE_SENSOR_COUNT] = {0U};
+  for (uint32_t sample = 0U; sample < CAL_SAMPLE_AVERAGES; ++sample)
+  {
+    uint16_t raw[LINE_SENSOR_COUNT];
+    if (!LineSensor_Read(raw))
+    {
+      return false;
+    }
+    for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+    {
+      if (raw[index] == 0U || raw[index] >= 4095U)
+      {
+        return false;
+      }
+      sum[index] += raw[index];
+    }
+  }
+  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+  {
+    values[index] = (uint16_t)((sum[index] + CAL_SAMPLE_AVERAGES / 2U) /
+                                CAL_SAMPLE_AVERAGES);
+  }
+  return true;
+}
+
+static CalibrationStatus Calibration_Fail(const char *reason)
+{
+  status = CALIBRATION_FAILED;
+  Calibration_ResetWindow();
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+  Calibration_PrintValues(reason);
+  return status;
 }
 
 void Calibration_CaptureBootReason(void)
@@ -212,28 +294,28 @@ bool Calibration_Init(void)
   bool watchdogReset = (bootResetFlags &
                         (RCC_CSR_IWDGRSTF | RCC_CSR_WWDGRSTF)) != 0U;
 
-  /* POR takes priority because PINRSTF may also be set at power-on. */
+  /* Ưu tiên POR vì cờ PINRSTF cũng có thể được đặt khi cấp nguồn. */
   if (record != NULL && record->firmwareCrc == firmwareCrc &&
       !(pinReset && !powerReset && !softwareReset && !watchdogReset) &&
       LineError_SetCalibration(record->white, record->black))
   {
+    for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+    {
+      calLow[index] = record->white[index];
+      calHigh[index] = record->black[index];
+    }
+    Calibration_PrintValues("LOADED");
     status = CALIBRATION_SAVED;
     return true;
   }
 
   status = CALIBRATION_IN_PROGRESS;
-  startMs = HAL_GetTick();
-  nextSampleMs = startMs;
-  lastLedMs = startMs;
-  lastProgressMs = startMs;
-  completedGroups = 0U;
-  Calibration_ResetGroup();
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    calLow[index] = UINT16_MAX;
+    calLow[index] = 0U;
     calHigh[index] = 0U;
   }
-  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+  Calibration_BeginSurface(CAL_SURFACE_WHITE);
   return false;
 }
 
@@ -245,46 +327,28 @@ CalibrationStatus Calibration_Task(void)
   }
 
   uint32_t nowMs = HAL_GetTick();
-  if (nowMs - lastLedMs >= CAL_LED_INTERVAL_MS)
+  uint32_t ledInterval = surface == CAL_SURFACE_WHITE ?
+                         CAL_WHITE_LED_INTERVAL_MS : CAL_BLACK_LED_INTERVAL_MS;
+  if (nowMs - lastLedMs >= ledInterval)
   {
     lastLedMs = nowMs;
     HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
   }
-  if (nowMs - startMs >= CAL_DURATION_MS)
+  if (nowMs - startMs >= CAL_SURFACE_TIMEOUT_MS)
   {
-    CalibrationRecord candidate = {0};
-    for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
-    {
-      candidate.white[index] = calLow[index];
-      candidate.black[index] = calHigh[index];
-    }
-    if (completedGroups == 0U || !Calibration_ValuesValid(&candidate))
-    {
-      status = CALIBRATION_FAILED;
-      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-      Calibration_PrintValues("FAILED: SPAN < 10");
-      return status;
-    }
-    if (!Calibration_Save() || !LineError_SetCalibration(calLow, calHigh))
-    {
-      status = CALIBRATION_FAILED;
-      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-      Calibration_PrintValues("FAILED: FLASH SAVE");
-      return status;
-    }
-    status = CALIBRATION_SAVED;
-    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
-    Calibration_PrintValues("DONE");
-    return status;
+    return Calibration_Fail(surface == CAL_SURFACE_WHITE ?
+                              "FAILED WHITE TIMEOUT" : "FAILED BLACK TIMEOUT");
   }
   if (nowMs - lastProgressMs >= CAL_PROGRESS_INTERVAL_MS)
   {
     lastProgressMs = nowMs;
-    char label[16];
-    (void)snprintf(label, sizeof(label), "%lus/%lus",
-                   (unsigned long)((nowMs - startMs) / 1000U),
-                   (unsigned long)(CAL_DURATION_MS / 1000U));
-    Calibration_PrintValues(label);
+    char message[80];
+    (void)snprintf(message, sizeof(message),
+                   "CAL %s STABLE=%u/%u; SPREAD <= %u ADC; WAIT <= %lu MS\r\n",
+                   Calibration_SurfaceName(), (unsigned)stableCount,
+                   (unsigned)CAL_STABLE_SAMPLES, (unsigned)CAL_STABLE_RANGE,
+                   (unsigned long)CAL_SURFACE_TIMEOUT_MS);
+    Calibration_Print(message);
   }
   if ((int32_t)(nowMs - nextSampleMs) < 0)
   {
@@ -293,38 +357,75 @@ CalibrationStatus Calibration_Task(void)
   nextSampleMs = nowMs + CAL_SAMPLE_INTERVAL_MS;
 
   uint16_t values[LINE_SENSOR_COUNT];
-  if (!LineSensor_Read(values))
+  if (!Calibration_ReadAveraged(values))
   {
-    Calibration_ResetGroup();
+    Calibration_ResetWindow();
     return status;
   }
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    if (values[index] < groupMin[index])
+    /* Both phases preserve this robot's BLACK > WHITE polarity. All eyes
+     * must see sufficient contrast on EVERY sample of the black window. */
+    if (surface == CAL_SURFACE_BLACK &&
+        (int32_t)values[index] - (int32_t)calLow[index] < (int32_t)CAL_MIN_SPAN)
     {
-      groupMin[index] = values[index];
+      Calibration_ResetWindow();
+      return status;
     }
-    if (values[index] > groupMax[index])
+    uint16_t low = values[index] < stableMin[index] ? values[index] : stableMin[index];
+    uint16_t high = values[index] > stableMax[index] ? values[index] : stableMax[index];
+    if ((uint16_t)(high - low) > CAL_STABLE_RANGE)
     {
-      groupMax[index] = values[index];
+      Calibration_ResetWindow();
+      return status;
     }
   }
-  if (++groupCount == CAL_GROUP_SAMPLES)
+
+  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
-    {
-      if (groupMax[index] < calLow[index])
-      {
-        calLow[index] = groupMax[index];
-      }
-      if (groupMin[index] > calHigh[index])
-      {
-        calHigh[index] = groupMin[index];
-      }
-    }
-    ++completedGroups;
-    Calibration_ResetGroup();
+    if (values[index] < stableMin[index]) { stableMin[index] = values[index]; }
+    if (values[index] > stableMax[index]) { stableMax[index] = values[index]; }
+    stableSum[index] += values[index];
   }
+  ++stableCount;
+  if (stableCount < CAL_STABLE_SAMPLES)
+  {
+    return status;
+  }
+
+  uint16_t *out = surface == CAL_SURFACE_WHITE ? calLow : calHigh;
+  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+  {
+    out[index] = (uint16_t)((stableSum[index] + stableCount / 2U) / stableCount);
+  }
+  if (surface == CAL_SURFACE_WHITE)
+  {
+    char message[80];
+    (void)snprintf(message, sizeof(message), "CAL WHITE READY ADC=%u,%u,%u,%u,%u\r\n",
+                   (unsigned)calLow[0], (unsigned)calLow[1], (unsigned)calLow[2],
+                   (unsigned)calLow[3], (unsigned)calLow[4]);
+    Calibration_Print(message);
+    Calibration_BeginSurface(CAL_SURFACE_BLACK);
+    return status;
+  }
+
+  CalibrationRecord candidate = {0};
+  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+  {
+    candidate.white[index] = calLow[index];
+    candidate.black[index] = calHigh[index];
+  }
+  if (!Calibration_ValuesValid(&candidate))
+  {
+    return Calibration_Fail("FAILED CONTRAST");
+  }
+  /* No Flash erase/write occurs until BOTH surfaces have passed validation. */
+  if (!Calibration_Save() || !LineError_SetCalibration(calLow, calHigh))
+  {
+    return Calibration_Fail("FAILED FLASH SAVE");
+  }
+  status = CALIBRATION_SAVED;
+  HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+  Calibration_PrintValues("DONE");
   return status;
 }
-

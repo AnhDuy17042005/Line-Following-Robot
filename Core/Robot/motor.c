@@ -2,8 +2,8 @@
 #include "robot_internal.h"
 
 #define ENCODER_COUNTS_PER_REVOLUTION 1320.0f
-/* M1 is on AO2/BO2; right encoder C1 is on TIM3 CH2. */
-/* Forward must move both wheels forward and report positive encoder RPM. */
+/* M1 nối với AO2/BO2; kênh C1 của encoder phải nối với TIM3 CH2. */
+/* Lệnh tiến phải làm cả hai bánh quay tiến và encoder báo RPM dương. */
 #define LEFT_FORWARD_IN1_STATE GPIO_PIN_SET
 #define RIGHT_FORWARD_IN1_STATE GPIO_PIN_RESET
 #define LEFT_ENCODER_FORWARD_SIGN 1.0f

@@ -3,6 +3,8 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+/* Dùng cùng tham số tuning với firmware, kiểm tra đáp ứng bằng công thức độc lập. */
+#include "../../Core/Robot/lyapunov.c"
 
 static float rpm(float speed)
 {
@@ -15,39 +17,56 @@ static void near(float actual, float expected, float tolerance)
   assert(fabsf(actual - expected) <= tolerance);
 }
 
-/* Constant-curvature motion from Section 6.2: e2=0 and sin(e3)=d*w/v.
-   Measured wheel speeds are supplied independently of the control output. */
-static void curve(float speed, float yaw)
+/* Chuyển động với curvature không đổi theo Mục 6.2: e2=0 và sin(e3)=d*w/v.
+   Vận tốc bánh xe đo được được cung cấp độc lập với output của controller. */
+static void curve(float speed, float yaw, float period)
 {
-  const int ticksPerSample = (int)ceilf(.012f / (speed * .01f));
+  const int ticksPerSample = (int)ceilf(LYAP_DS_MIN_M / (speed * period));
+  /* Sai số trừ hai góc/thời điểm float tăng khi rút ngắn cửa sổ đạo hàm. */
+  const float rawTolerance = 2e-4f * fmaxf(1.0f, 8.0f / LYAP_WR_WINDOW);
   float left = rpm(speed - WHEEL_SPACING_M * yaw / 2.0f);
   float right = rpm(speed + WHEEL_SPACING_M * yaw / 2.0f);
   LineLyapunov_Reset();
-  near(LineLyapunov_Update(0, speed, left, right, .01f), 0, 1e-6f);
-  for (int tick = 1; tick <= 500; ++tick)
+  near(LineLyapunov_Update(0, speed, left, right, period), 0, 1e-6f);
+  for (int tick = 1; tick <= 1400; ++tick)
   {
-    float command = LineLyapunov_Update(0, speed, left, right, .01f);
+    float command = LineLyapunov_Update(0, speed, left, right, period);
     if (tick < ticksPerSample)
       near(LineLyapunov_GetE3(), 0, 1e-6f);
     else
       near(LineLyapunov_GetE3(), asinf(LINE_SENSOR_D_M * yaw / speed), 2e-5f);
-    if (tick < 9 * ticksPerSample) /* N + 1 distance-gated phi samples. */
+    if (tick < (int)(LYAP_WR_WINDOW + 1U) * ticksPerSample)
     {
       near(LineLyapunov_GetOmegaRefRaw(), 0, 1e-6f);
       near(LineLyapunov_GetOmegaRef(), 0, 1e-6f);
     }
     else
     {
-      near(LineLyapunov_GetOmegaRefRaw(), yaw, 2e-4f);
-      /* With no extra low-pass stage, the first complete window is usable. */
-      near(LineLyapunov_GetOmegaRef(), yaw, 2e-4f);
-      if (tick >= 480)
+      near(LineLyapunov_GetOmegaRefRaw(), yaw, rawTolerance);
+      /* Step response giải tích: cập nhật một lần với Ts/tau cho mỗi mẫu phi mới.
+         Giá trị phải được giữ nguyên tại mọi tick giữa các mẫu. */
+      int updates = tick / ticksPerSample - (int)LYAP_WR_WINDOW;
+      float expected = yaw * (1.0f - powf(1.0f - period / LYAP_WR_FILTER_TAU_S, updates));
+      near(LineLyapunov_GetOmegaRef(), expected, 2e-4f);
+      if (tick >= 1380)
       {
         near(LineLyapunov_GetOmegaRef(), yaw, .002f);
         near(command, yaw, .003f);
       }
     }
   }
+  float held = LineLyapunov_GetOmegaRef();
+  float heldRaw = LineLyapunov_GetOmegaRefRaw();
+  /* Chưa di chuyển: cả cửa sổ lẫn bộ lọc đều không được cập nhật. */
+  for (int tick = 0; tick < 100; ++tick)
+  {
+    assert(isfinite(LineLyapunov_Update(0, speed, 0, 0, period)));
+    near(LineLyapunov_GetOmegaRef(), held, 0);
+    near(LineLyapunov_GetOmegaRefRaw(), heldRaw, 0);
+  }
+  /* Input không hợp lệ cũng phải xóa lịch sử low-pass khác 0. */
+  assert(isnan(LineLyapunov_Update(0, speed, NAN, 0, period)));
+  near(LineLyapunov_Update(0, speed, left, right, period), 0, 0);
   LineLyapunov_Reset();
   near(LineLyapunov_GetE3(), 0, 0);
   near(LineLyapunov_GetOmegaRef(), 0, 0);
@@ -61,27 +80,35 @@ static void curvature_limits(void)
   float left = rpm(speed - WHEEL_SPACING_M * yaw / 2);
   float right = rpm(speed + WHEEL_SPACING_M * yaw / 2);
   LineLyapunov_Reset();
-  for (int i=0; i<400; ++i)
+  for (int i=0; i<600; ++i)
     assert(isfinite(LineLyapunov_Update(0, speed, left, right, .01f)));
   near(LineLyapunov_GetOmegaRefRaw(), yaw, .001f);
   near(LineLyapunov_GetOmegaRef(), .99f * speed / LINE_SENSOR_D_M, .001f);
-  /* Apply the lower reference-speed bound immediately, even between updates. */
+  /* Áp dụng ngay giới hạn dưới của vận tốc reference, kể cả giữa các lần cập nhật. */
   LineLyapunov_Update(0, .10f, 0, 0, .01f);
   near(LineLyapunov_GetOmegaRef(), .99f * .10f / LINE_SENSOR_D_M, .001f);
+  LineLyapunov_Update(0, speed, 0, 0, .01f);
+  near(LineLyapunov_GetOmegaRef(), .99f * speed / LINE_SENSOR_D_M, .001f);
 
   LineLyapunov_Reset();
-  float rawPeak=0;
+  float rawPeak=0, filteredPeak=0, expected=0;
+  const int ticksPerSample = (int)ceilf(LYAP_DS_MIN_M / (speed * .01f));
+  const int firstEstimateTick = (int)(LYAP_WR_WINDOW + 1U) * ticksPerSample;
   for (int i=0; i<400; ++i)
   {
-    /* Alternating 7.5 mm centroid steps on a straight line. */
+    /* Centroid thay đổi luân phiên từng bước 7.5 mm trên line thẳng. */
     float error = ((i/11)%2) ? .0075f : -.0075f;
     assert(isfinite(LineLyapunov_Update(error, speed, rpm(speed), rpm(speed), .01f)));
     rawPeak=fmaxf(rawPeak, fabsf(LineLyapunov_GetOmegaRefRaw()));
     float raw = LineLyapunov_GetOmegaRefRaw();
+    if (i >= firstEstimateTick && i % ticksPerSample == 0)
+      expected += (.01f / LYAP_WR_FILTER_TAU_S) * (raw - expected);
     float maxRef = .99f * speed / LINE_SENSOR_D_M;
-    near(LineLyapunov_GetOmegaRef(), fminf(maxRef, fmaxf(-maxRef, raw)), 2e-6f);
+    near(LineLyapunov_GetOmegaRef(), fminf(maxRef, fmaxf(-maxRef, expected)), 2e-6f);
+    filteredPeak = fmaxf(filteredPeak, fabsf(LineLyapunov_GetOmegaRef()));
   }
   assert(rawPeak > .05f);
+  assert(filteredPeak < rawPeak * .5f);
   LineLyapunov_Reset();
   near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
   near(LineLyapunov_GetOmegaRef(), 0, 0);
@@ -90,6 +117,8 @@ static void curvature_limits(void)
 static void initial_curvature(void)
 {
   const float speed = .25f;
+  const int ticksPerSample = (int)ceilf(LYAP_DS_MIN_M / (speed * .01f));
+  const int firstEstimateTick = (int)(LYAP_WR_WINDOW + 1U) * ticksPerSample;
   for (int sign = -1; sign <= 1; sign += 2)
   {
     LineLyapunov_Reset();
@@ -97,18 +126,27 @@ static void initial_curvature(void)
     float measuredOmegaRef = sign * .18f;
     float leftRpm = rpm(speed - WHEEL_SPACING_M * measuredOmegaRef / 2);
     float rightRpm = rpm(speed + WHEEL_SPACING_M * measuredOmegaRef / 2);
-    for (int tick = 0; tick < 40; ++tick)
+    for (int tick = 0; tick < 1500; ++tick)
     {
       float command = LineLyapunov_UpdateWithInitialOmegaRef(
-          0, speed, leftRpm, rightRpm, .01f, initialOmegaRef);
+          0, speed, leftRpm, rightRpm, .01f,
+          tick < 70 ? initialOmegaRef : 0.0f);
       assert(isfinite(command));
-      assert(!LineLyapunov_HasOmegaRefEstimate());
-      near(LineLyapunov_GetOmegaRefRaw(), 0, 1e-6f);
-      near(LineLyapunov_GetOmegaRef(), initialOmegaRef, 1e-6f);
+      if (tick < firstEstimateTick)
+      {
+        assert(!LineLyapunov_HasOmegaRefEstimate());
+        near(LineLyapunov_GetOmegaRefRaw(), 0, 1e-6f);
+        near(LineLyapunov_GetOmegaRef(), initialOmegaRef, 1e-6f);
+      }
+      else
+      {
+        assert(LineLyapunov_HasOmegaRefEstimate());
+        int updates = tick / ticksPerSample - (int)LYAP_WR_WINDOW;
+        float expected = measuredOmegaRef + (initialOmegaRef - measuredOmegaRef) *
+                         powf(1.0f - .01f / LYAP_WR_FILTER_TAU_S, updates);
+        near(LineLyapunov_GetOmegaRef(), expected, 2e-4f);
+      }
     }
-    for (int tick = 0; tick < 80; ++tick)
-      assert(isfinite(LineLyapunov_UpdateWithInitialOmegaRef(
-          0, speed, leftRpm, rightRpm, .01f, initialOmegaRef)));
     near(LineLyapunov_GetOmegaRefRaw(), measuredOmegaRef, 2e-4f);
     near(LineLyapunov_GetOmegaRef(), measuredOmegaRef, 2e-4f);
     assert(LineLyapunov_HasOmegaRefEstimate());
@@ -123,6 +161,8 @@ static void initial_curvature(void)
 
 int main(void)
 {
+  /* Tp = 1.35 s và zeta = 0.69: tần số tự nhiên theo Mục 6.2.5. */
+  const float expectedWn = 3.2150809f;
   LineLyapunov_Reset();
   for (int i = 0; i < 100; ++i)
     near(LineLyapunov_Update(0, .25f, rpm(.25f), rpm(.25f), .01f), 0, 1e-6f);
@@ -132,31 +172,32 @@ int main(void)
     LineLyapunov_Reset();
     float error = sign * .005f;
     near(LineLyapunov_Update(error, .25f, 0, 0, .01f),
-         1.13f * 1.13f / .25f * error, 1e-5f);
+         expectedWn * expectedWn / .25f * error, 1e-5f);
     near(LineLyapunov_Update(error, .35f, 0, 0, .01f),
-         1.13f * 1.13f / .35f * error, 1e-5f);
-    /* Speed changes recompute gains without fabricating measured distance. */
+         expectedWn * expectedWn / .35f * error, 1e-5f);
+    /* Thay đổi vận tốc sẽ tính lại gain mà không tạo thêm quãng đường đo giả. */
     near(LineLyapunov_Update(error, .10f, 0, 0, .01f),
-         .452f * .452f / .10f * error, 1e-5f);
+         expectedWn * expectedWn / .10f * error, 1e-5f);
     near(LineLyapunov_Update(error, 0, 0, 0, .01f),
-         .226f * .226f / .05f * error, 1e-5f);
+         expectedWn * expectedWn / .05f * error, 1e-5f);
     near(LineLyapunov_Update(sign, .25f, 0, 0, .01f), sign * 4.0f, 0);
     near(LineLyapunov_GetE3(), 0, 0);
     near(LineLyapunov_GetOmegaRef(), 0, 0);
     near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
-    curve(.25f, sign * .25f / .8f); /* R800 */
-    curve(.25f, sign * .25f / .5f);
-    curve(.35f, sign * .35f / .8f);
-    curve(.35f, sign * .35f / .5f); /* R500 and reset/curved reentry */
+    curve(.25f, sign * .25f / .8f, .01f); /* R800 */
+    curve(.25f, sign * .25f / .5f, .01f);
+    curve(.35f, sign * .35f / .8f, .01f);
+    curve(.35f, sign * .35f / .5f, .01f); /* R500 và reset/vào lại đoạn cong */
+    curve(.25f, sign * .25f / .8f, .02f); /* Bộ lọc dùng Ts được truyền vào. */
 
     LineLyapunov_Reset();
     LineLyapunov_Update(0, .25f, rpm(.25f), rpm(.25f), .01f);
     for (int i = 1; i <= 5; ++i)
       LineLyapunov_Update(sign * .1f, .25f, rpm(.25f), rpm(.25f), .01f);
-    near(LineLyapunov_GetE3(), sign * asinf(1), 1e-6f); /* asin clamp */
+    near(LineLyapunov_GetE3(), sign * asinf(1), 1e-6f); /* giới hạn asin */
   }
 
-  /* Every argument rejects NaN/Inf; a bad call clears accumulated history. */
+  /* Mọi đối số đều từ chối NaN/Inf; lời gọi không hợp lệ xóa lịch sử tích lũy. */
   const float invalid[] = {NAN, INFINITY, -INFINITY};
   for (unsigned bad = 0; bad < sizeof(invalid) / sizeof(invalid[0]); ++bad)
     for (int arg = 0; arg < 5; ++arg)
@@ -176,5 +217,5 @@ int main(void)
   near(LineLyapunov_Update(0, .25f, rpm(.25f), rpm(.25f), .01f), 0, 0);
   curvature_limits();
   initial_curvature();
-  puts("PASS: N=8 curvature window, initial fork reference, equilibrium bounds, Lyapunov law, signs, measured-distance gate, R500/R800 reentry, speed changes, clamps and invalid-input resets");
+  printf("PASS: N=%u window, step response, sample holds, noise attenuation, fork reference blending, equilibrium bounds, Lyapunov law, signs, measured-distance gate, R500/R800 reentry, speed changes, clamps and invalid-input resets\n", (unsigned)LYAP_WR_WINDOW);
 }

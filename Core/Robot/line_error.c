@@ -2,7 +2,7 @@
 
 #include <stddef.h>
 
-/* A wide calibration span can make a clear partial line read below 0.5. */
+/* Dải calibration rộng có thể khiến line rõ nhưng chỉ phủ một phần sensor cho giá trị dưới 0.5. */
 #define MIN_LINE_SIGNAL 0.5f
 #define MIN_PARTIAL_LINE_SIGNAL 0.10f
 #define MIN_PARTIAL_LINE_ADC 100
@@ -10,7 +10,7 @@
 static uint16_t adcWhite[LINE_SENSOR_COUNT];
 static uint16_t adcBlack[LINE_SENSOR_COUNT];
 static bool calibrationReady;
-/* On this robot T1 is on the right and T5 is on the left. */
+/* Trên robot này, T1 nằm bên phải và T5 nằm bên trái. */
 static const float sensorPositionMm[LINE_SENSOR_COUNT] = {
   -30.0f, -15.0f, 0.0f, 15.0f, 30.0f
 };
