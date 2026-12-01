@@ -56,13 +56,20 @@ void LineLyapunov_Reset(void);
 float LineLyapunov_Update(float errorMeters, float speedRefMps,
                           float leftRpm, float rightRpm, float periodSeconds);
 /* Chỉ dùng reference ban đầu đến khi cửa sổ curvature cập nhật theo quãng đường
-   có đủ mẫu, sau đó chuyển dần sang curvature đo được với tau = 0.31 s;
+   có đủ mẫu, sau đó chuyển dần sang curvature đo được với tau cấu hình;
    khi bám line thông thường, truyền giá trị 0 qua Update. */
 float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
                                              float speedRefMps,
                                              float leftRpm, float rightRpm,
                                              float periodSeconds,
                                              float initialOmegaRef);
+/* Giữ reference cho feedforward và e3* trong pha bắt nhánh; e3 và curvature
+   estimator vẫn cập nhật. Reset lịch sử khi chuyển sang đo line bằng 5 mắt. */
+float LineLyapunov_UpdateWithFixedOmegaRef(float errorMeters,
+                                           float speedRefMps,
+                                           float leftRpm, float rightRpm,
+                                           float periodSeconds,
+                                           float fixedOmegaRef);
 float LineLyapunov_GetE3(void);
 /* Feedforward đã lọc/giới hạn, được dùng trong luật điều khiển. */
 float LineLyapunov_GetOmegaRef(void);

@@ -119,11 +119,12 @@ static void Lyap_PushPhi(float phi, float tBar, float periodSeconds)
  * periodSeconds: sampling time của controller [s]
  * Trả về w [rad/s].
  */
-float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
+static float Lyap_Update(float errorMeters,
                                              float speedRefMps,
                                              float leftRpm, float rightRpm,
                                              float periodSeconds,
-                                             float initialOmegaRef)
+                                             float initialOmegaRef,
+                                             bool holdOmegaRef)
 {
   if (!isfinite(LYAP_TP_S) || LYAP_TP_S <= 0.0f ||
       !isfinite(errorMeters) || !isfinite(speedRefMps) || speedRefMps < 0.0f ||
@@ -213,8 +214,11 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
   {
     return Lyap_Invalid();
   }
-  /* Giới hạn reference đã lọc cho cả feedforward và e3*. */
-  lyap.omegaRef = Lyap_Clamp(lyap.omegaRefFiltered,
+  /* Khi bắt nhánh, reference do tuyến đường quyết định. Vẫn cập nhật e3 và
+     curvature estimator ở trên, nhưng không dùng curvature quá độ của cặp
+     mắt bên để thay reference trước khi T3 bắt line ổn định. Cùng reference
+     được dùng cho cả feedforward và e3*, giữ nguyên luật Lyapunov bên dưới. */
+  lyap.omegaRef = Lyap_Clamp(holdOmegaRef ? initialOmegaRef : lyap.omegaRefFiltered,
                              -maxOmegaRef, maxOmegaRef);
   float sinE3Star = LINE_SENSOR_D_M * lyap.omegaRef / vRef;
   if (!isfinite(sinE3Star))
@@ -239,6 +243,26 @@ float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
     return Lyap_Invalid();
   }
   return Lyap_Clamp(omega, -LYAP_OMEGA_MAX_RAD_S, LYAP_OMEGA_MAX_RAD_S);
+}
+
+float LineLyapunov_UpdateWithInitialOmegaRef(float errorMeters,
+                                             float speedRefMps,
+                                             float leftRpm, float rightRpm,
+                                             float periodSeconds,
+                                             float initialOmegaRef)
+{
+  return Lyap_Update(errorMeters, speedRefMps, leftRpm, rightRpm,
+                     periodSeconds, initialOmegaRef, false);
+}
+
+float LineLyapunov_UpdateWithFixedOmegaRef(float errorMeters,
+                                           float speedRefMps,
+                                           float leftRpm, float rightRpm,
+                                           float periodSeconds,
+                                           float fixedOmegaRef)
+{
+  return Lyap_Update(errorMeters, speedRefMps, leftRpm, rightRpm,
+                     periodSeconds, fixedOmegaRef, true);
 }
 
 float LineLyapunov_Update(float errorMeters, float speedRefMps,

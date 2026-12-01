@@ -7,9 +7,9 @@
 #define FORK_SPEED_MPS ROBOT_CRUISE_SPEED_MPS
 #define FORK_MAX_YAW_RAD_S 1.5f
 
-/* R = 0.80 m, tương ứng 0.4375 rad/s tại cruise speed chung 0.25 m/s.
+/* Curvature = 1.5 /m: reference 0.525 rad/s tại cruise speed 0.35 m/s.
    Lệnh yaw tại nhánh rẽ vẫn chịu giới hạn FORK_MAX_YAW_RAD_S. */
-#define FORK_INITIAL_CURVATURE_INV_M 1.5f
+#define FORK_INITIAL_CURVATURE_INV_M 1.8f
 #define FORK_ACQUIRED_TICKS 3U /* Three consecutive 10 ms centre-line samples. */
 
 #define FORK_SIDE_SIGNAL 0.35f
@@ -223,7 +223,10 @@ float ForkNavigation_UpdateYaw(
     return 0.0f;
   }
 
-  float yawRate = LineLyapunov_UpdateWithInitialOmegaRef(
+  /* Chỉ giữ reference trong FORK; handoff T3 và warmup 5 mắt ở bên dưới
+     vẫn dùng bộ ước lượng thông thường. Không ép dấu output Lyapunov. */
+  float yawRate = (
+      LineLyapunov_UpdateWithFixedOmegaRef)(
       errorMeters,
       FORK_SPEED_MPS,
       leftRpm,

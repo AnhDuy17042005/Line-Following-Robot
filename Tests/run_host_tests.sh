@@ -11,7 +11,7 @@ if [ "${1:-}" = "--uart" ]; then
 elif [ "${1:-}" = "--color" ]; then
   test_names="color_sensor"
 elif [ "${1:-}" = "--fork" ]; then
-  test_names="fork_capture"
+  test_names="fork_capture fork_reference"
 fi
 for test_name in $test_names; do
   "${CC:-cc}" $test_options -std=c11 -Wall -Wextra -Werror -pedantic -g \
