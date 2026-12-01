@@ -25,6 +25,8 @@
 
 #define STATUS_HEARTBEAT_MS 1000U
 #define UART_LOG_INTERVAL_MS 100U
+#define UART_QUEUE_SIZE 512U
+#define UART_TX_CHUNK_SIZE 32U
 
 extern TIM_HandleTypeDef htim2;
 extern UART_HandleTypeDef huart3;
@@ -76,11 +78,54 @@ static uint8_t ledTicks;
 static RobotProcess process;
 static bool calibrationMode;
 static bool calibrationReported;
+static bool bufferedUart;
+static char uartQueue[UART_QUEUE_SIZE];
+static uint16_t uartHead;
+static uint16_t uartTail;
+static uint16_t uartCount;
 
 static void Robot_Print(const char *message)
 {
-  (void)HAL_UART_Transmit(&huart3, (uint8_t *)message,
-                          (uint16_t)strlen(message), 20U);
+  size_t length = strlen(message);
+  if (!bufferedUart)
+  {
+    (void)HAL_UART_Transmit(&huart3, (uint8_t *)message, (uint16_t)length, 20U);
+    return;
+  }
+  /* Xếp cả thông báo hoặc bỏ cả thông báo; không cắt một hàng khi đầy FIFO.
+     Mọi log runtime đi qua cùng FIFO để không xen chữ vào giữa hàng bảng. */
+  if (length > UART_QUEUE_SIZE - uartCount)
+  {
+    return;
+  }
+  for (size_t index = 0U; index < length; ++index)
+  {
+    uartQueue[uartHead] = message[index];
+    uartHead = (uint16_t)((uartHead + 1U) % UART_QUEUE_SIZE);
+  }
+  uartCount += (uint16_t)length;
+}
+
+static void Robot_ServiceUart(void)
+{
+  if (!bufferedUart || uartCount == 0U)
+  {
+    return;
+  }
+  uint16_t length = uartCount < UART_TX_CHUNK_SIZE ? uartCount : UART_TX_CHUNK_SIZE;
+  if (length > UART_QUEUE_SIZE - uartTail)
+  {
+    length = (uint16_t)(UART_QUEUE_SIZE - uartTail);
+  }
+  /* Tối đa 32 byte/lần gọi (~2.8 ms tại 115200 baud), rồi kiểm tra tick
+     điều khiển. Không gửi một hàng dài >10 ms bằng một lệnh blocking. */
+  if (HAL_UART_Transmit(&huart3, (uint8_t *)&uartQueue[uartTail], length, 20U) != HAL_OK)
+  {
+    uartHead = uartTail = uartCount = 0U;
+    return;
+  }
+  uartTail = (uint16_t)((uartTail + length) % UART_QUEUE_SIZE);
+  uartCount -= length;
 }
 
 static const char *Robot_PhaseName(RobotPhase phase)
@@ -115,9 +160,9 @@ static const char *Robot_ColorName(ColorSensorColor color)
 
 static void Robot_PrintLogHeader(void)
 {
-  Robot_Print("           |||          TCRT5000        |||      ROBOT        |||             TCS34725\r\n");
-  Robot_Print("-----------------------------------------------------------------------------------------------------\r\n");
-  Robot_Print("        ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm) |||     R     G     B Clear Color  OK\r\n");
+  Robot_Print("           |||          TCRT5000        |||                    ROBOT                   |||   ENCODER    |||             TCS34725\r\n");
+  Robot_Print("------------------------------------------------------------------------------------------------------------------------------------------------\r\n");
+  Robot_Print("        ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm)  e3(rad) omega_R(rad/s) |||  RPM_L  RPM_R |||     R     G     B Clear Color  OK\r\n");
 }
 
 /* Chỉ giới hạn phép chuyển đổi dữ liệu chẩn đoán; không đưa giá trị làm tròn vào controller. */
@@ -131,11 +176,25 @@ static int Robot_LogScaled(float value, float scale)
   return (int)fminf(9999.0f, fmaxf(-9999.0f, scaled));
 }
 
+static void Robot_LogRadians(char output[12], float value)
+{
+  if (!isfinite(value))
+  {
+    return; /* Giữ ký hiệu --- đã khởi tạo bởi bên gọi. */
+  }
+  int thousandths = Robot_LogScaled(value, 1000.0f);
+  unsigned magnitude = (unsigned)(thousandths < 0 ? -thousandths : thousandths);
+  (void)snprintf(output, 12U, "%s%u.%03u",
+                 thousandths < 0 ? "-" : "+", (magnitude / 1000U) % 10U,
+                 magnitude % 1000U);
+}
+
 /* Một hàng đồng bộ, không dùng printf float hoặc chèn delay vào vòng điều khiển.
    TCS chỉ được đọc ở READ_COLOR; các pha sau hiển thị mẫu màu đã lưu. */
 static void Robot_LogStatus(const char *state,
                             const uint16_t values[LINE_SENSOR_COUNT],
-                            float errorMeters, bool errorValid)
+                            float errorMeters, bool errorValid,
+                            float leftMeasuredRpm, float rightMeasuredRpm)
 {
   uint32_t nowMs = HAL_GetTick();
   if (nowMs - lastLogMs < UART_LOG_INTERVAL_MS)
@@ -157,12 +216,18 @@ static void Robot_LogStatus(const char *state,
   }
 
   char error[16] = "---";
+  char heading[12] = "---";
+  char omegaRef[12] = "---";
   if (errorValid && isfinite(errorMeters))
   {
     int tenthsMm = Robot_LogScaled(errorMeters, 10000.0f);
     int magnitude = tenthsMm < 0 ? -tenthsMm : tenthsMm;
     (void)snprintf(error, sizeof(error), "%s%d.%d",
                    tenthsMm < 0 ? "-" : "+", magnitude / 10, magnitude % 10);
+    /* Đọc đúng trạng thái estimator đã dùng ở chu kỳ điều khiển hiện tại.
+       Không chạy lại estimator chỉ để in UART. */
+    Robot_LogRadians(heading, LineLyapunov_GetE3());
+    Robot_LogRadians(omegaRef, LineLyapunov_GetOmegaRef());
   }
 
   char colors[24];
@@ -180,14 +245,26 @@ static void Robot_LogStatus(const char *state,
   ColorSensorColor color = process.cargoColor != COLOR_SENSOR_NONE ?
                           process.cargoColor : process.candidateColor;
   const char *displayState = process.whitePaused ? "WHITE_PAUSE" : state;
-  char message[112];
+  char leftRpm[12] = "---";
+  char rightRpm[12] = "---";
+  if (isfinite(leftMeasuredRpm))
+  {
+    (void)snprintf(leftRpm, sizeof(leftRpm), "%d", Robot_LogScaled(leftMeasuredRpm, 1.0f));
+  }
+  if (isfinite(rightMeasuredRpm))
+  {
+    (void)snprintf(rightRpm, sizeof(rightRpm), "%d", Robot_LogScaled(rightMeasuredRpm, 1.0f));
+  }
+  char message[176];
   int length = snprintf(message, sizeof(message),
-                         "%10lu ||| %s ||| %-11.11s %6s ||| %s %-4s %2u/10\r\n",
+                         "%10lu ||| %s ||| %-11.11s %6s %8s %14s ||| %6s %6s ||| %s %-4s %2u/10\r\n",
                          (unsigned long)nowMs, sensors, displayState, error,
+                         heading, omegaRef,
+                         leftRpm, rightRpm,
                          colors, Robot_ColorName(color), (unsigned)process.colorStreak);
   if (length > 0 && length < (int)sizeof(message))
   {
-    (void)HAL_UART_Transmit(&huart3, (uint8_t *)message, (uint16_t)length, 20U);
+    Robot_Print(message);
   }
 }
 
@@ -213,10 +290,9 @@ static void Robot_HoldDrive(const char *reason,
     lastWarningMs = nowMs;
     warningReported = true;
   }
-  (void)leftRpm;
-  (void)rightRpm;
   Robot_LogStatus(process.phase == RUN_TO_LOAD && !process.distanceStarted ?
-                  "WAIT_LINE" : Robot_PhaseName(process.phase), values, 0.0f, false);
+                  "WAIT_LINE" : Robot_PhaseName(process.phase), values, 0.0f, false,
+                  leftRpm, rightRpm);
 }
 
 /* Giới hạn yaw trước khi phân bổ vận tốc bánh xe, giữ vận tốc trung bình yêu cầu.
@@ -381,6 +457,8 @@ static void Robot_StopLoadTask(float leftRpm, float rightRpm)
 
 bool Robot_Init(void)
 {
+  bufferedUart = false;
+  uartHead = uartTail = uartCount = 0U;
   memset(&process, 0, sizeof(process));
   process.cargoColor = COLOR_SENSOR_NONE;
   process.candidateColor = COLOR_SENSOR_NONE;
@@ -427,11 +505,13 @@ bool Robot_Init(void)
   lastControlMs = HAL_GetTick();
   lastLogMs = lastControlMs;
   robotStatus = ROBOT_STATUS_NO_LINE;
+  bufferedUart = true;
   return true;
 }
 
 void Robot_Task(void)
 {
+  Robot_ServiceUart();
   if (calibrationMode)
   {
     CalibrationStatus result = Calibration_Task();
@@ -462,7 +542,7 @@ void Robot_Task(void)
     }
     if (HAL_GetTick() - lastControlMs >= 100U)
     {
-      Robot_HoldDrive("NO TIM2 TICK", NULL, 0.0f, 0.0f);
+      Robot_HoldDrive("NO TIM2 TICK", NULL, NAN, NAN);
     }
     return;
   }
@@ -481,7 +561,7 @@ void Robot_Task(void)
 
   if (!isfinite(periodSeconds) || periodSeconds <= 0.0f)
   {
-    Robot_HoldDrive("INVALID CONTROL PERIOD", NULL, 0.0f, 0.0f);
+    Robot_HoldDrive("INVALID CONTROL PERIOD", NULL, NAN, NAN);
     return;
   }
   Motor_ReadSpeed(periodSeconds, &leftMeasuredRpm, &rightMeasuredRpm);
@@ -501,14 +581,15 @@ void Robot_Task(void)
     Robot_ReadColorTask();
     bool lineRead = LineSensor_Read(lineValues);
     Robot_LogStatus(Robot_PhaseName(process.phase), lineRead ? lineValues : NULL,
-                    0.0f, false);
+                    0.0f, false, leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
 
   if (process.phase == STOP_LOAD)
   {
     bool lineRead = LineSensor_Read(lineValues);
-    Robot_LogStatus("STOP_LOAD", lineRead ? lineValues : NULL, 0.0f, false);
+    Robot_LogStatus("STOP_LOAD", lineRead ? lineValues : NULL, 0.0f, false,
+                    leftMeasuredRpm, rightMeasuredRpm);
     Robot_StopLoadTask(leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
@@ -529,6 +610,8 @@ void Robot_Task(void)
       ++process.endWhiteTicks;
     }
     LineLyapunov_Reset();
+    /* Even one all-white sample breaks consecutive T3 acquisition. */
+    ForkNavigation_InvalidateSample();
     if (process.distanceStarted && !process.whitePaused &&
         process.endWhiteTicks >= END_WHITE_CONFIRM_TICKS)
     {
@@ -539,7 +622,8 @@ void Robot_Task(void)
       robotStatus = ROBOT_STATUS_STOPPED;
       Robot_Print("WHITE PAUSE 5/5; WAITING FOR LINE\r\n");
     }
-    Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, 0.0f, false);
+    Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, 0.0f, false,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
   process.endWhiteTicks = 0U;
@@ -576,7 +660,8 @@ void Robot_Task(void)
     robotStatus = ROBOT_STATUS_STOPPED;
     Robot_EnterPhase(STOP_LOAD);
     lastLogMs = HAL_GetTick() - UART_LOG_INTERVAL_MS;
-    Robot_LogStatus("STOP_LOAD", lineValues, 0.0f, false);
+    Robot_LogStatus("STOP_LOAD", lineValues, 0.0f, false,
+                    leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
 
@@ -609,32 +694,54 @@ void Robot_Task(void)
   bool selectedSideSeen = false;
   bool branchAcquired = false;
   bool estimatorSampleValid = true;
-  /* Keep the selected group after acquisition; Reset() on the existing
-     white-pause/reposition path still restores normal all-sensor tracking. */
-  bool useBranchGroup = process.phase == FORK ||
-                        (process.phase == RUN_TO_END && ForkNavigation_IsActive());
-  bool lineValid = useBranchGroup ?
-                   ForkNavigation_Calculate(lineValues,
-                                            process.cargoColor == COLOR_SENSOR_RED,
-                                            &errorMeters, &selectedSideSeen,
-                                            &branchAcquired, &estimatorSampleValid) :
-                   LineError_Calculate(lineValues, &errorMeters);
+
+  bool lineValid = process.phase == FORK
+      ? ForkNavigation_Calculate(
+            lineValues,
+            process.cargoColor == COLOR_SENSOR_RED,
+            &errorMeters,
+            &selectedSideSeen,
+            &branchAcquired,
+            &estimatorSampleValid)
+      : LineError_Calculate(lineValues, &errorMeters);
+
   if (!lineValid)
   {
-    Robot_HoldDrive(process.phase == FORK ? "FORK LINE LOST" : "NO LINE",
-                    lineValues, leftMeasuredRpm, rightMeasuredRpm);
+    Robot_HoldDrive(
+        process.phase == FORK ? "FORK LINE LOST" : "NO LINE",
+        lineValues,
+        leftMeasuredRpm,
+        rightMeasuredRpm);
     return;
   }
 
   if (process.phase == FORK)
   {
-    if (ForkNavigation_AdvanceAcquisition(selectedSideSeen, branchAcquired))
+    if (ForkNavigation_AdvanceAcquisition(
+            selectedSideSeen,
+            branchAcquired))
     {
-      /* The selected group already provides a real centre-referenced
-         measurement. Do not switch to both branches or reset its history. */
+      /* Đã bắt nhánh: chuyển về đo line bằng cả năm mắt. */
+      if (!LineError_Calculate(lineValues, &errorMeters))
+      {
+        Robot_HoldDrive(
+            "FORK EXIT LINE LOST",
+            lineValues,
+            leftMeasuredRpm,
+            rightMeasuredRpm);
+        return;
+      }
+
+      /*
+       * Đổi từ sai số theo cặp mắt có offset sang sai số
+       * theo tâm dãy mắt: reset lịch sử bộ ước lượng.
+       */
+      LineLyapunov_Reset();
       ForkNavigation_BeginExit();
+
       Robot_EnterPhase(RUN_TO_END);
       Robot_Print("FORK BRANCH ACQUIRED; FOLLOW LINE\r\n");
+
       estimatorSampleValid = true;
     }
   }
@@ -700,7 +807,7 @@ void Robot_Task(void)
   Motor_SetDuty(leftDutyPercent, rightDutyPercent);
   robotStatus = ROBOT_STATUS_RUNNING;
   Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, errorMeters,
-                  estimatorSampleValid);
+                  estimatorSampleValid, leftMeasuredRpm, rightMeasuredRpm);
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *timer)

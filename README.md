@@ -97,6 +97,17 @@ ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null
 python3 -m serial.tools.miniterm /dev/ttyUSB0 115200
 ```
 
+Phần đọc màu dùng các giao dịch một byte tại từng địa chỉ RGBC `0x14–0x1B`,
+đọc cả byte thấp và byte cao thật. Cách này tránh đường đọc nhiều byte gây
+lặp byte cuối (ví dụ B thành `0x9797`). Hai lượt đọc phải khớp nhau trước khi
+trả mẫu; nếu cảm biến cập nhật dữ liệu giữa hai lượt, firmware thử lại ở lần
+đọc tiếp theo. Ngưỡng phân loại đỏ/xanh giữ nguyên. Có thể kiểm thử riêng
+driver, gồm mô phỏng lỗi lặp byte và các giá trị 16-bit, bằng:
+
+```bash
+bash Tests/run_host_tests.sh --color
+```
+
 ## Chọn firmware để nạp
 
 Mỗi preset có thư mục build riêng; mã trong `Core/Robot/` không cần sửa.
@@ -115,6 +126,10 @@ Nếu terminal chưa tìm thấy Ninja hoặc `arm-none-eabi-*`, thêm bộ côn
 
 ```bash
 export PATH="$HOME/.local/share/stm32cube/bundles/gnu-tools-for-stm32/14.3.1+st.2/bin:$HOME/.local/share/stm32cube/bundles/ninja/1.13.2+st.1/bin:$PATH"
+```
+
+```bash
+cmake --preset test-sensor && cmake --build --preset test-sensor && st-flash --reset write build/test-sensor/LineRobot.bin 0x08000000
 ```
 
 Build và nạp firmware robot:
@@ -222,10 +237,10 @@ PD dự phòng.
 UART hiển thị bảng mỗi **100 ms**, theo cách chia cột của `Tests/test_sensor.c`:
 
 ```text
-           |||          TCRT5000        |||      ROBOT        |||             TCS34725
------------------------------------------------------------------------------------------------------
-        ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm) |||     R     G     B Clear Color  OK
-     27958 ||| 1000 2000 3000 4000 4095 ||| RUN_TO_END   -14.9 |||  1234  5678 21074 40000 BLUE 10/10
+           |||          TCRT5000        |||                    ROBOT                   |||   ENCODER    |||             TCS34725
+------------------------------------------------------------------------------------------------------------------------------------------------
+        ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm)  e3(rad) omega_R(rad/s) |||  RPM_L  RPM_R |||     R     G     B Clear Color  OK
+     27958 ||| 1000 2000 3000 4000 4095 ||| RUN_TO_END   -14.9   +0.125         -0.500 |||     60     75 |||    94   166   187   446 BLUE 10/10
 ```
 
 - `ms`: thời gian STM32 từ lúc khởi động, dùng khi ghi dữ liệu.
@@ -234,8 +249,17 @@ UART hiển thị bảng mỗi **100 ms**, theo cách chia cột của `Tests/te
   `FORK`, `RUN_TO_END`; `WAIT_LINE` khi chưa bắt được line đầu tiên,
   `WHITE_PAUSE` khi đã dừng tạm do 5 mắt trắng.
 - `e2(mm)`: sai số đang dùng để điều khiển, hiển thị trực tiếp theo mm,
-  dương về trái, âm về phải. Ví dụ `-14.9` là −14.9 mm. Khi đang chọn nhóm
-  nhánh, đây là trọng tâm nhóm được chọn. Mẫu không hợp lệ hiển thị `---`.
+  dương về trái, âm về phải. Ví dụ `-14.9` là −14.9 mm. Trong `FORK`, đây
+  là sai số do module chọn nhánh cung cấp. Mẫu không hợp lệ hiển thị `---`.
+- `e3(rad)`: góc sai số ước lượng, đơn vị radian, hiển thị 3 chữ số thập phân.
+- `omega_R(rad/s)`: tốc độ góc tham chiếu đã lọc và giới hạn, đúng giá trị
+  bộ điều khiển sử dụng, hiển thị 3 chữ số thập phân. Đây không phải lệnh
+  quay cuối cùng của robot. Hai cột lấy từ cùng chu kỳ với `e2`; giữ giá trị
+  khởi tạo 0 khi estimator chưa đủ mẫu, và hiển thị `---` khi `e2` không hợp lệ.
+- `RPM_L/RPM_R`: tốc độ **đo từ encoder** của bánh trái/phải, cùng chu kỳ
+  với `e2`, đơn vị vòng/phút. Giá trị 0 là phép đo đứng yên hợp lệ; `---`
+  nghĩa là chưa có phép đo hoặc phép đo không hợp lệ. Đây là RPM đo, không
+  phải RPM đặt của controller.
 - `R/G/B/Clear`: mẫu màu đọc được gần nhất. Chưa có mẫu hoặc đọc lỗi thì
   hiển thị `---`. Chỉ đọc I2C trong `READ_COLOR`; sau khi xác nhận hàng,
   các cột này giữ mẫu đã lưu để tránh I2C làm gián đoạn bám line.
@@ -246,9 +270,13 @@ Trong `STOP_LOAD` và `READ_COLOR`, firmware vẫn quét line để hiển thị
 T1..T5, nhưng giữ `e2=---` vì chưa chạy bộ điều khiển bám line. ADC lỗi
 hiển thị các mắt bằng `---`; cảnh báo dạng `WARN <lý do>; RETRY` được giới
 hạn mỗi giây. Các mốc chuyển pha, dừng trắng và xác nhận màu vẫn được in.
-Bảng bỏ các trường RPM, PWM, STBY, yaw, e3, omega_R và quãng đường.
-Không thêm delay vào vòng điều khiển. Một hàng dữ liệu ADC 12-bit và RGBC
-16-bit dài tối đa 103 byte, cần khoảng 8.94 ms truyền ở 115200 baud.
+Bảng bỏ các trường PWM, STBY, yaw, e3, omega_R và quãng đường. RPM vẫn
+được đo và gửi trong `STOP_LOAD`, `READ_COLOR`, dừng trắng và khi mẫu line
+không hợp lệ; thiếu `e2` không làm mất số đo RPM. Một hàng dài tối đa
+121 byte. Log runtime và thông báo trạng thái dùng chung FIFO 512 byte,
+truyền tối đa 32 byte mỗi lần gọi `Robot_Task` (~2.8 ms tại 115200 baud),
+rồi kiểm tra tick điều khiển. Khi FIFO đầy thì bỏ cả thông báo để không
+làm hỏng cấu trúc hàng; không thêm delay hoặc đổi thuật toán điều khiển.
 
 ### Ghi CSV và vẽ đồ thị
 
@@ -267,22 +295,50 @@ dữ liệu. Chờ lấy hàng, đọc màu và dừng trắng/chạy lại vẫ
 bộ dữ liệu. Các thông báo dừng của firmware cũ vẫn được hỗ trợ. Có thể đặt thời gian ghi bằng `--duration 60` (60 giây).
 Chạy lại lệnh cho lần đo tiếp theo; số thứ tự tăng từ số lớn nhất đã lưu.
 
-Công cụ `record_run.py` đọc được cả bảng `|||` mới và frame `C,...` của
-firmware cũ. Bảng mới chỉ gửi sai số và cảm biến; các cột RPM trong CSV
-được để trống, đồ thị vận tốc không có mẫu đo. Công cụ vẫn giữ hai CSV và
-hai PNG để tương thích dữ liệu cũ; đồ thị e2 tiếp tục hoạt động. Chờ lấy
-hàng, đọc màu và dừng trắng đều nằm trong cùng phiên ghi.
+Công cụ `record_run.py` in mọi dòng UART nhận được ra terminal và lưu đầy
+đủ vào `Runs/run_N/data.csv`. Mỗi dòng UART tương ứng một hàng CSV; bảng
+cảm biến được tách thành các cột:
 
-Nếu USB-UART ngắt, chương trình giữ cùng cặp CSV, chờ và thử mở lại cổng mỗi
+```text
+time_s,mcu_ms,record_type,state,T1,T2,T3,T4,T5,e2_mm,e3_rad,omega_r_rad_s,left_rpm,right_rpm,color_r,color_g,color_b,color_clear,color,color_confirm,uart_line
+```
+
+`record_type=sample` là hàng dữ liệu cảm biến; `text` là header, thông báo
+chuyển pha/rẽ nhánh, cảnh báo hoặc dòng chưa parse được. Cột `uart_line`
+giữ nguyên nội dung dòng UART, gồm cả khoảng trắng và các dấu `|||`.
+`color_confirm` giữ số lần xác nhận như `10/10`. Giá trị thiếu `---` được
+để trống ở cột số; giá trị đo bằng 0 vẫn được ghi là 0. Dòng thông báo không
+có thời gian MCU thì để trống cột thời gian. Dòng trùng và dòng đánh dấu
+reset/kết thúc phiên vẫn được lưu trong `data.csv`.
+
+Công cụ cũng đọc bảng `|||` mới, lưu `e2`, `e3_rad` và
+`omega_r_rad_s` vào `e2_N.csv` và
+RPM trái/phải vào `wheel_speeds_N.csv` với cùng thời gian từ MCU. Khi nhấn
+Ctrl+C hoặc hết `--duration`, chương trình tự xuất `e2_N.png` và
+`wheel_speeds_N.png`; đồ thị vận tốc có hai đường trái/phải trên cùng hệ
+trục. Có thể ghi tự động 60 giây bằng:
+
+```bash
+python3 Tools/record_run.py --port /dev/ttyUSB0 --duration 60
+```
+
+Các frame `C,...` và bảng bốn nhóm cột cũ vẫn đọc được. Bảng cũ thiếu cột
+RPM sẽ để trống các ô vận tốc; chương trình cảnh báo nếu cả phiên không
+có số đo RPM. Chờ lấy hàng, đọc màu và dừng trắng vẫn nằm trong cùng
+phiên ghi. Dữ liệu thiếu của các lần chạy cũ không thể khôi phục bằng
+firmware mới.
+
+Nếu USB-UART ngắt, chương trình giữ cùng bộ CSV, chờ và thử mở lại cổng mỗi
 0.5 giây. Dữ liệu nhận lại giữ nguyên khoảng thời gian bị thiếu theo đồng hồ
 MCU. Có thể nhấn Ctrl+C để lưu khi đang chờ. Khi tên `ttyUSB0` có thể đổi sau
 kết nối lại, dùng đường dẫn ổn định trong `/dev/serial/by-id/` cho `--port`.
 
-Mỗi lần có dữ liệu sẽ tạo đúng **2 CSV và 2 PNG**, ví dụ:
+Mỗi lần có dữ liệu sẽ tạo **3 CSV và 2 PNG**, ví dụ:
 
 ```text
 Runs/run_1/
-  e2_1.csv             # time_s,e2_mm
+  data.csv             # toàn bộ cột cảm biến và từng dòng UART gốc
+  e2_1.csv             # time_s,e2_mm,e3_rad,omega_r_rad_s
   wheel_speeds_1.csv   # time_s,left_rpm,right_rpm
   e2_1.png
   wheel_speeds_1.png
@@ -290,7 +346,7 @@ Runs/run_1/
 
 Lần tiếp theo là `Runs/run_2/` với hậu tố `_2`, rồi `_3`, ...
 Đồ thị vận tốc dùng **một hệ trục**, hai đường bánh trái/phải và đơn vị **rpm**.
-Đồ thị e2 dùng đơn vị mm. Hai CSV dùng chung thời gian từ MCU, quy về 0 ở mẫu
+Đồ thị e2 dùng đơn vị mm. Các hàng dữ liệu dùng chung thời gian từ MCU, quy về 0 ở mẫu
 đầu tiên. Mẫu e2 không hợp lệ để trống và không được vẽ thành sai số 0.
 Các khoảng thiếu dữ liệu dài hơn 250 ms được ngắt trên đồ thị.
 

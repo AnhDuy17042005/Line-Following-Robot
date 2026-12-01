@@ -36,8 +36,9 @@ typedef enum
 /* Gọi khi motor đã dừng: quá trình khởi tạo chờ lần tích phân màu
    đầu tiên hoàn tất. deviceId có thể là NULL. */
 ColorSensorStatus ColorSensor_Init(uint8_t *deviceId);
-/* Đọc I2C dạng blocking với timeout 100 ms cho mỗi lần truyền. Thực hiện ngoài
-   bước điều khiển 10 ms của robot cho đến khi có cơ chế đọc bất đồng bộ. */
+/* Đọc từng byte RGBC tại địa chỉ riêng, kiểm tra hai snapshot liên tiếp.
+   NOT_READY nếu chưa có kết quả hoặc snapshot thay đổi giữa hai lượt đọc.
+   I2C blocking, timeout 100 ms/giao dịch; chỉ gọi khi motor robot đã dừng. */
 ColorSensorStatus ColorSensor_Read(ColorSensorSample *sample);
 ColorSensorColor ColorSensor_Detect(const ColorSensorSample *sample);
 

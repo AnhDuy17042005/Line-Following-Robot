@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record one UART session into two numbered CSV files and two PNG plots."""
+"""Record all UART output to data.csv, plus two CSV series and two PNG plots."""
 import argparse
 import csv
 from dataclasses import dataclass
@@ -17,15 +17,39 @@ class Sample:
     e2_mm: float
     left_rpm: int | None
     right_rpm: int | None
+    e3_rad: float | None = None
+    omega_r_rad_s: float | None = None
+    state: str | None = None
+    line_adc: tuple[int | None, ...] = (None,) * 5
+    color_rgbc: tuple[int | None, ...] = (None,) * 4
+    color: str | None = None
+    color_confirm: str | None = None
 
 
 def parse_table_sample(line):
     columns = [part.split() for part in line.strip().split('|||')]
-    if len(columns) != 4 or list(map(len, columns)) != [1, 5, 2, 6]:
+    shape = list(map(len, columns))
+    if shape not in ([1, 5, 2, 6], [1, 5, 2, 2, 6], [1, 5, 4, 2, 6]):
         return None
     try:
         ms = int(columns[0][0])
-        state, error = columns[2]
+        state, error = columns[2][:2]
+        estimates = [None, None]
+        if len(columns[2]) == 4:
+            for index, value in enumerate(columns[2][2:]):
+                if value == '---':
+                    continue
+                if not re.fullmatch(r'[+-][0-9]\.[0-9]{3}', value):
+                    return None
+                estimates[index] = float(value)
+        colors = columns[-1]
+        left_rpm = right_rpm = None
+        if len(columns) == 5:
+            for value in columns[3]:
+                if value != '---' and not re.fullmatch(r'[+-]?[0-9]{1,4}', value):
+                    return None
+            left_rpm, right_rpm = [int(value) if value != '---' else None
+                                   for value in columns[3]]
         if not (0 <= ms < 2**32) or state not in {
                 'RUN_TO_LOAD', 'STOP_LOAD', 'READ_COLOR', 'RUN_TO_FORK',
                 'FORK', 'RUN_TO_END', 'WAIT_LINE', 'WHITE_PAUSE'}:
@@ -33,12 +57,12 @@ def parse_table_sample(line):
         for value in columns[1]:
             if value != '---' and not 0 <= int(value) <= 4095:
                 return None
-        for value in columns[3][:4]:
+        for value in colors[:4]:
             if value != '---' and not 0 <= int(value) <= 65535:
                 return None
-        if columns[3][4] not in {'NONE', 'RED', 'BLUE'}:
+        if colors[4] not in {'NONE', 'RED', 'BLUE'}:
             return None
-        if not re.fullmatch(r'(?:[0-9]|10)/10', columns[3][5]):
+        if not re.fullmatch(r'(?:[0-9]|10)/10', colors[5]):
             return None
         valid = error != '---'
         if valid and not re.fullmatch(r'[+-][0-9]{1,3}\.[0-9]', error):
@@ -46,8 +70,13 @@ def parse_table_sample(line):
         e2 = float(error) if valid else 0.0
     except ValueError:
         return None
-    # The readable firmware table deliberately has no wheel-speed fields.
-    return Sample(ms, valid, e2, None, None)
+    return Sample(
+        ms, valid, e2, left_rpm, right_rpm, *estimates,
+        state=state,
+        line_adc=tuple(int(value) if value != '---' else None for value in columns[1]),
+        color_rgbc=tuple(int(value) if value != '---' else None for value in colors[:4]),
+        color=colors[4], color_confirm=colors[5],
+    )
 
 
 def parse_sample(line):
@@ -85,13 +114,23 @@ class RunRecorder:
         self.files = [
             (self.directory / f'e2_{self.index}.csv').open('w', newline='', encoding='utf-8'),
             (self.directory / f'wheel_speeds_{self.index}.csv').open('w', newline='', encoding='utf-8'),
+            (self.directory / 'data.csv').open('w', newline='', encoding='utf-8'),
         ]
-        self.error_writer, self.wheel_writer = [csv.writer(f) for f in self.files]
-        self.error_writer.writerow(['time_s', 'e2_mm'])
+        self.error_writer, self.wheel_writer = [csv.writer(f) for f in self.files[:2]]
+        self.data_writer = csv.DictWriter(self.files[2], fieldnames=[
+            'time_s', 'mcu_ms', 'record_type', 'state',
+            'T1', 'T2', 'T3', 'T4', 'T5',
+            'e2_mm', 'e3_rad', 'omega_r_rad_s', 'left_rpm', 'right_rpm',
+            'color_r', 'color_g', 'color_b', 'color_clear', 'color', 'color_confirm',
+            'uart_line',
+        ])
+        self.data_writer.writeheader()
+        self.error_writer.writerow(['time_s', 'e2_mm', 'e3_rad', 'omega_r_rad_s'])
         self.wheel_writer.writerow(['time_s', 'left_rpm', 'right_rpm'])
         self.previous_ms = None
         self.elapsed_ms = 0
         self.samples = 0
+        self.rpm_samples = 0
         self.done = False
         print(f'Recording run {self.index}: {self.directory}', flush=True)
 
@@ -103,29 +142,52 @@ class RunRecorder:
     def feed(self, line):
         if self.done:
             return
-        line = line.strip()
-        if '|||' in line or line.startswith('---') or line.startswith(('STATE ', 'LOAD STOP', 'COLOR INIT FAIL',
-                            'COLOR READ ERROR', 'CARGO ', 'RESUME ', 'WARN ', 'A=',
-                            'WHITE PAUSE ', 'LINE REACQUIRED;', 'LOAD DETECT ',
-                            'LOAD SIGNAL ', 'CAL LOADED ')):
-            print(line, flush=True)
+        raw_line = line.rstrip('\r\n')
+        line = raw_line.strip()
+        print(raw_line, flush=True)
+        sample = parse_sample(line)
+        delta = None
+        data = {'record_type': 'text', 'uart_line': raw_line}
+        if sample is not None:
+            delta = 0 if self.previous_ms is None else (sample.mcu_ms - self.previous_ms) % 2**32
+            data.update(
+                record_type='sample', mcu_ms=sample.mcu_ms, state=sample.state,
+                e2_mm=f'{sample.e2_mm:.1f}' if sample.valid else '',
+                e3_rad=f'{sample.e3_rad:.3f}' if sample.e3_rad is not None else '',
+                omega_r_rad_s=(f'{sample.omega_r_rad_s:.3f}'
+                               if sample.omega_r_rad_s is not None else ''),
+                left_rpm=sample.left_rpm, right_rpm=sample.right_rpm,
+                color=sample.color, color_confirm=sample.color_confirm,
+            )
+            data.update(zip(('T1', 'T2', 'T3', 'T4', 'T5'), sample.line_adc))
+            data.update(zip(('color_r', 'color_g', 'color_b', 'color_clear'), sample.color_rgbc))
+            if delta <= 2**31:
+                data['time_s'] = f'{(self.elapsed_ms + delta) / 1000:.3f}'
+        # Lưu mọi dòng trước khi lọc mẫu trùng/lỗi hoặc kết thúc phiên.
+        # Cột uart_line giữ cả header, thông báo nhánh, WARN và dòng chưa parse được.
+        self.data_writer.writerow(data)
+        self.files[2].flush()
         if (line == 'STATE STOP_END' or 'MOTORS STOPPED' in line or
                 '; STOPPED' in line or (self.samples and line.startswith('ROBOT INIT'))):
             self.done = True
             return
-        sample = parse_sample(line)
         if sample is None or self.previous_ms == sample.mcu_ms:
             return
-        delta = 0 if self.previous_ms is None else (sample.mcu_ms - self.previous_ms) % 2**32
         if delta > 2**31:
             self.done = True  # MCU reset: finish this session without mixing runs.
             return
         self.elapsed_ms += delta
         self.previous_ms = sample.mcu_ms
         t = f'{self.elapsed_ms / 1000:.3f}'
-        self.error_writer.writerow([t, f'{sample.e2_mm:.1f}' if sample.valid else ''])
+        self.error_writer.writerow([
+            t, f'{sample.e2_mm:.1f}' if sample.valid else '',
+            f'{sample.e3_rad:.3f}' if sample.e3_rad is not None else '',
+            f'{sample.omega_r_rad_s:.3f}' if sample.omega_r_rad_s is not None else '',
+        ])
         self.wheel_writer.writerow([t, sample.left_rpm, sample.right_rpm])
         self.samples += 1
+        if sample.left_rpm is not None or sample.right_rpm is not None:
+            self.rpm_samples += 1
         for f in self.files:
             f.flush()
 
@@ -192,6 +254,9 @@ def main():
     if not recorder.samples:
         print('No UART table or legacy C,... samples received; no plots generated.', file=sys.stderr)
         return 1
+    if not recorder.rpm_samples:
+        print('No wheel RPM received; wheel CSV columns are empty. '
+              'Use firmware with the RPM_L/RPM_R UART columns.', file=sys.stderr)
     render_run(recorder.directory, recorder.index)
     print(f'Saved {recorder.samples} samples: {recorder.directory}', flush=True)
     return result

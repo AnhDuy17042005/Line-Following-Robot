@@ -1,13 +1,3 @@
-/*
- * Reference replacement for Core/Robot/fork_navigation.c.
- * Copy together with main_ref.c and robot_internal_ref.h (see HUONG_DAN.txt).
- *
- * Group-selection principle adapted from NgHungFl/AGV_ROBOT, commit
- * 4be563439009c9be1daf5629512c019af1eba666, BSP/Line_Sensor/line_sensor.c.
- * This implementation keeps LineRobot's controller, geometry and sign:
- * T1 is RIGHT, T5 is LEFT; positive error/yaw points LEFT; error is in metres.
- * No Lyapunov equations, gains, estimator or actuator model are changed.
- */
 #include "robot_internal.h"
 
 #include <math.h>
@@ -15,27 +5,21 @@
 
 #define FORK_PATTERN_TICKS 1U
 #define FORK_SPEED_MPS ROBOT_CRUISE_SPEED_MPS
-#define FORK_MAX_YAW_RAD_S 1.2f
-#define FORK_ACQUIRED_TICKS 1U
+#define FORK_MAX_YAW_RAD_S 1.5f
 
-/* Keep this robot's existing fork detection, including the outer sensors. */
+/* R = 0.80 m, tương ứng 0.4375 rad/s tại cruise speed chung 0.25 m/s.
+   Lệnh yaw tại nhánh rẽ vẫn chịu giới hạn FORK_MAX_YAW_RAD_S. */
+#define FORK_INITIAL_CURVATURE_INV_M 1.5f
+#define FORK_ACQUIRED_TICKS 3U /* Three consecutive 10 ms centre-line samples. */
+
 #define FORK_SIDE_SIGNAL 0.35f
 #define FORK_CENTER_WHITE_MAX 0.20f
-
-/* The reference repo groups consecutive sensors at 350/1000 and weights
- * their signal above a 50/1000 floor. No extra position filter is added. */
-#define FORK_GROUP_SIGNAL 0.35f
-#define FORK_SOFT_FLOOR 0.05f
-#define FORK_GROUP_MAX_SENSORS 3
-
-static const float forkSensorPositionM[LINE_SENSOR_COUNT] = {
-  -0.030f, -0.015f, 0.0f, 0.015f, 0.030f
-};
+#define FORK_BRANCH_CENTER_SIGNAL 0.35f
+#define FORK_OPPOSITE_WHITE_MAX 0.20f
 
 static uint8_t patternTicks;
 static uint8_t acquiredTicks;
 static bool sideSeen;
-static bool branchSelectionActive;
 static bool exitWarmup;
 
 void ForkNavigation_Reset(void)
@@ -43,26 +27,27 @@ void ForkNavigation_Reset(void)
   patternTicks = 0U;
   acquiredTicks = 0U;
   sideSeen = false;
-  branchSelectionActive = false;
   exitWarmup = false;
 }
 
-bool ForkNavigation_IsActive(void)
-{
-  return branchSelectionActive;
-}
-
-bool ForkNavigation_PatternConfirmed(const uint16_t values[LINE_SENSOR_COUNT])
+bool ForkNavigation_PatternConfirmed(
+    const uint16_t values[LINE_SENSOR_COUNT])
 {
   float signal[LINE_SENSOR_COUNT];
+
   if (!LineError_GetSignals(values, signal))
   {
     patternTicks = 0U;
     return false;
   }
+
   float right = fmaxf(signal[0], signal[1]);
   float left = fmaxf(signal[3], signal[4]);
-  if (left >= FORK_SIDE_SIGNAL && right >= FORK_SIDE_SIGNAL &&
+
+  /* Chỉ nhận diện ngã rẽ khi cả hai phía thấy màu đen
+     và T3 thấy màu trắng. */
+  if (left >= FORK_SIDE_SIGNAL &&
+      right >= FORK_SIDE_SIGNAL &&
       signal[2] <= FORK_CENTER_WHITE_MAX)
   {
     if (patternTicks < FORK_PATTERN_TICKS)
@@ -74,6 +59,7 @@ bool ForkNavigation_PatternConfirmed(const uint16_t values[LINE_SENSOR_COUNT])
   {
     patternTicks = 0U;
   }
+
   return patternTicks >= FORK_PATTERN_TICKS;
 }
 
@@ -81,7 +67,6 @@ void ForkNavigation_Begin(void)
 {
   acquiredTicks = 0U;
   sideSeen = false;
-  branchSelectionActive = true;
   exitWarmup = false;
 }
 
@@ -89,107 +74,103 @@ void ForkNavigation_InvalidateSample(void)
 {
   patternTicks = 0U;
   acquiredTicks = 0U;
-  /* An ADC/timing gap must not erase the chosen route. Reset() still clears
-   * it on initialization or the existing five-white-sample pause/recovery. */
 }
 
-bool ForkNavigation_Calculate(const uint16_t values[LINE_SENSOR_COUNT],
-                              bool turnLeft, float *errorMeters,
-                              bool *selectedSideSeen, bool *branchAcquired,
-                              bool *estimatorSampleValid)
+bool ForkNavigation_Calculate(
+    const uint16_t values[LINE_SENSOR_COUNT],
+    bool turnLeft,
+    float *errorMeters,
+    bool *selectedSideSeen,
+    bool *branchAcquired,
+    bool *estimatorSampleValid)
 {
-  if (errorMeters == NULL || selectedSideSeen == NULL ||
-      branchAcquired == NULL || estimatorSampleValid == NULL)
+  if (estimatorSampleValid == NULL)
   {
     return false;
   }
-  *selectedSideSeen = false;
-  *branchAcquired = false;
+
   *estimatorSampleValid = false;
 
+  if (errorMeters == NULL ||
+      selectedSideSeen == NULL ||
+      branchAcquired == NULL)
+  {
+    return false;
+  }
+
   float signal[LINE_SENSOR_COUNT];
+
   if (!LineError_GetSignals(values, signal))
   {
     return false;
   }
 
-  int first = -1;
-  int last = -1;
-  int start = -1;
-  unsigned groupCount = 0U;
-  for (int index = 0; index <= (int)LINE_SENSOR_COUNT; ++index)
+  uint32_t innerIndex = turnLeft ? 3U : 1U;
+  uint32_t outerIndex = turnLeft ? 4U : 0U;
+
+  float selectedInner = signal[innerIndex];
+  float selectedOuter = signal[outerIndex];
+
+  float oppositeInner = signal[turnLeft ? 1U : 3U];
+  float oppositeOuter = signal[turnLeft ? 0U : 4U];
+
+  *selectedSideSeen =
+      selectedInner >= 0.25f ||
+      selectedOuter >= 0.25f;
+
+  bool centerSeen =
+      signal[2] >= FORK_BRANCH_CENTER_SIGNAL;
+
+  bool oppositeClear =
+      oppositeInner < FORK_OPPOSITE_WHITE_MAX &&
+      oppositeOuter < FORK_OPPOSITE_WHITE_MAX;
+
+  /*
+   * Khi rẽ, chỉ hai sensor ở phía đã chọn tham gia điều hướng.
+   * Sensor bên trong là mốc error bằng 0.
+   * Sensor bên ngoài điều hướng robot vào sâu hơn trong nhánh.
+   */
+  bool selectedLineValid = LineError_CalculateRange(
+      values,
+      turnLeft ? 3U : 0U,
+      turnLeft ? 4U : 1U,
+      errorMeters);
+
+  /* Hand off only after T3 itself sees the line and the opposite branch
+   * is clear. An inner side sensor alone does not mean the line is centred.
+   * AdvanceAcquisition() confirms this condition on consecutive samples. */
+  *branchAcquired = oppositeClear && centerSeen;
+
+  if (selectedLineValid)
   {
-    bool active = index < (int)LINE_SENSOR_COUNT &&
-                  signal[index] >= FORK_GROUP_SIGNAL;
-    if (active && start < 0)
-    {
-      start = index;
-    }
-    else if (!active && start >= 0)
-    {
-      ++groupCount;
-      /* Indices increase from RIGHT to LEFT on this robot.
-       * LEFT keeps the last group; RIGHT keeps the first group. */
-      if (first < 0 || turnLeft)
-      {
-        first = start;
-        last = index - 1;
-      }
-      start = -1;
-    }
-  }
-  if (first < 0)
-  {
-    return false; /* No measurement: never feed a synthetic zero to Lyapunov. */
+    *errorMeters -= turnLeft ? 0.015f : -0.015f;
+    *estimatorSampleValid = true;
+    return true;
   }
 
-  /* Acquisition is only a mission/log milestone, not a change of sensor
-   * selector: declare it once the only visible group includes T3. */
-  *branchAcquired = groupCount == 1U && first <= 2 && last >= 2;
-
-  if (last - first + 1 > FORK_GROUP_MAX_SENSORS)
+  /*
+   * Line có thể chuyển từ cặp sensor bên sang T3 trước khi
+   * xác nhận xong. T3 chỉ dùng cho handoff; các sensor phía
+   * đối diện không tham gia điều hướng.
+   */
+  if (centerSeen && oppositeClear)
   {
-    if (turnLeft)
-    {
-      first = last - FORK_GROUP_MAX_SENSORS + 1;
-    }
-    else
-    {
-      last = first + FORK_GROUP_MAX_SENSORS - 1;
-    }
+    *errorMeters = 0.0f;
+    return true;
   }
 
-  float total = 0.0f;
-  float weighted = 0.0f;
-  for (int index = first; index <= last; ++index)
-  {
-    float contribution = fmaxf(signal[index] - FORK_SOFT_FLOOR, 0.0f);
-    total += contribution;
-    weighted += forkSensorPositionM[index] * contribution;
-    if ((turnLeft && index > 2) || (!turnLeft && index < 2))
-    {
-      *selectedSideSeen = true;
-    }
-  }
-  if (!(total > 0.0f) || !isfinite(total) || !isfinite(weighted))
-  {
-    return false;
-  }
-
-  /* A single coordinate system is used before, during and after the fork.
-   * In particular, there is no +/-15 mm offset at the inner sensor. */
-  *errorMeters = weighted / total;
-  *estimatorSampleValid = true; /* T3 is a real measurement here as well. */
-  return true;
+  return false;
 }
 
-bool ForkNavigation_AdvanceAcquisition(bool selectedSideSeen,
-                                       bool branchAcquired)
+bool ForkNavigation_AdvanceAcquisition(
+    bool selectedSideSeen,
+    bool branchAcquired)
 {
   if (selectedSideSeen)
   {
     sideSeen = true;
   }
+
   if (sideSeen && branchAcquired)
   {
     if (acquiredTicks < FORK_ACQUIRED_TICKS)
@@ -201,6 +182,7 @@ bool ForkNavigation_AdvanceAcquisition(bool selectedSideSeen,
   {
     acquiredTicks = 0U;
   }
+
   return acquiredTicks >= FORK_ACQUIRED_TICKS;
 }
 
@@ -212,51 +194,91 @@ float ForkNavigation_SpeedMps(void)
 void ForkNavigation_BeginExit(void)
 {
   exitWarmup = true;
-  /* Keep branchSelectionActive: the group follows the line back to T3. */
 }
 
-float ForkNavigation_UpdateYaw(float errorMeters, bool estimatorSampleValid,
-                               bool turnLeft,
-                               float leftRpm, float rightRpm,
-                               float periodSeconds)
+static float ForkNavigation_InitialOmegaRef(
+    bool turnLeft,
+    float speedMps)
 {
-  (void)turnLeft; /* Route direction is expressed by the selected measurement. */
+  return (turnLeft ? 1.0f : -1.0f) *
+         speedMps *
+         FORK_INITIAL_CURVATURE_INV_M;
+}
+
+float ForkNavigation_UpdateYaw(
+    float errorMeters,
+    bool estimatorSampleValid,
+    bool turnLeft,
+    float leftRpm,
+    float rightRpm,
+    float periodSeconds)
+{
   if (!estimatorSampleValid)
   {
+    /*
+     * Handoff chỉ dựa vào T3 là mẫu tổng hợp,
+     * không phải lateral error đo được.
+     */
     LineLyapunov_Reset();
     return 0.0f;
   }
-  /* Exactly the normal line-following entry point of the existing model.
-   * Only the imposed colour-based initial curvature is removed. The model
-   * continues to estimate omega_R using its unchanged equations. */
-  float yawRate = LineLyapunov_Update(errorMeters, FORK_SPEED_MPS,
-                                      leftRpm, rightRpm, periodSeconds);
+
+  float yawRate = LineLyapunov_UpdateWithInitialOmegaRef(
+      errorMeters,
+      FORK_SPEED_MPS,
+      leftRpm,
+      rightRpm,
+      periodSeconds,
+      ForkNavigation_InitialOmegaRef(turnLeft, FORK_SPEED_MPS));
+
   if (!isfinite(yawRate))
   {
     return yawRate;
   }
-  return fminf(FORK_MAX_YAW_RAD_S,
-               fmaxf(-FORK_MAX_YAW_RAD_S, yawRate));
+
+  return fminf(
+      FORK_MAX_YAW_RAD_S,
+      fmaxf(-FORK_MAX_YAW_RAD_S, yawRate));
 }
 
-float ForkNavigation_UpdateExitYaw(float errorMeters, bool turnLeft,
-                                   float speedMps, float leftRpm,
-                                   float rightRpm, float periodSeconds)
+float ForkNavigation_UpdateExitYaw(
+    float errorMeters,
+    bool turnLeft,
+    float speedMps,
+    float leftRpm,
+    float rightRpm,
+    float periodSeconds)
 {
-  (void)turnLeft;
   bool warmingUp = exitWarmup;
-  float yawRate = LineLyapunov_Update(errorMeters, speedMps, leftRpm,
-                                      rightRpm, periodSeconds);
+
+  float yawRate = warmingUp
+      ? LineLyapunov_UpdateWithInitialOmegaRef(
+            errorMeters,
+            speedMps,
+            leftRpm,
+            rightRpm,
+            periodSeconds,
+            ForkNavigation_InitialOmegaRef(turnLeft, speedMps))
+      : LineLyapunov_Update(
+            errorMeters,
+            speedMps,
+            leftRpm,
+            rightRpm,
+            periodSeconds);
+
   if (!isfinite(yawRate))
   {
     return yawRate;
   }
+
   if (LineLyapunov_HasOmegaRefEstimate())
   {
     exitWarmup = false;
   }
-  /* Retain the existing 1.2 rad/s exit cap until an estimate is available,
-   * without reinitializing the estimator or injecting a fixed turn. */
-  return warmingUp ? fminf(FORK_MAX_YAW_RAD_S,
-                           fmaxf(-FORK_MAX_YAW_RAD_S, yawRate)) : yawRate;
+
+  return warmingUp
+      ? fminf(
+            FORK_MAX_YAW_RAD_S,
+            fmaxf(-FORK_MAX_YAW_RAD_S, yawRate))
+      : yawRate;
 }

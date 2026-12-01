@@ -33,7 +33,7 @@ def render_run(directory, index):
     if not errors or not wheels:
         raise ValueError(f'No measured samples in {directory}')
     with tempfile.TemporaryDirectory(prefix='linerobot-matplotlib-') as cache:
-        # Keep the plotting cache outside the four output files.
+        # Keep the plotting cache outside the recorded output files.
         previous_cache = os.environ.get('MPLCONFIGDIR')
         os.environ['MPLCONFIGDIR'] = cache
         try:

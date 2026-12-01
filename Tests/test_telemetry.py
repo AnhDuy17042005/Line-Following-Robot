@@ -1,4 +1,4 @@
-"""Kiểm thử trên host: mỗi tiến trình ghi tạo một cặp file CSV và hai đồ thị."""
+"""Kiểm thử ghi toàn bộ UART, hai chuỗi dữ liệu CSV và hai đồ thị."""
 import io
 import math
 import os
@@ -21,6 +21,17 @@ def frame(ms, e2=25, valid=1, phase=0, left=60, right=75):
 def table(ms, error='+2.5', state='RUN_TO_END'):
     return (f'{ms:10} ||| 1000 2000 3000 4000 4095 ||| {state:11} {error:>6} '
             '|||  1234  5678 21074 40000 BLUE 10/10')
+
+
+def rpm_table(ms, error='+2.5', state='RUN_TO_END', left=60, right=75):
+    columns = table(ms, error, state).split('|||')
+    return '|||'.join(columns[:3]) + f'||| {left} {right} |||' + columns[3]
+
+
+def estimator_table(ms, error='+2.5', e3='+0.125', omega_r='-0.500', **kwargs):
+    columns = rpm_table(ms, error, **kwargs).split('|||')
+    columns[2] += f'{e3} {omega_r} '
+    return '|||'.join(columns)
 
 
 class TelemetryTests(unittest.TestCase):
@@ -79,6 +90,115 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual([r['e2_mm'] for r in errors], ['-14.9', '', '0.0'])
         self.assertEqual([r['time_s'] for r in errors], ['0.000', '0.100', '0.200'])
         self.assertTrue(all(r['left_rpm'] == r['right_rpm'] == '' for r in wheels))
+
+    def test_rpm_table_parser(self):
+        sample = parse_sample(rpm_table(1234, '-14.9', left=-4, right=65))
+        self.assertEqual((sample.mcu_ms, sample.e2_mm, sample.valid), (1234, -14.9, True))
+        self.assertEqual((sample.left_rpm, sample.right_rpm), (-4, 65))
+        sample = parse_sample(rpm_table(1400, '---', 'STOP_LOAD', left=0, right=0))
+        self.assertFalse(sample.valid)
+        self.assertEqual((sample.left_rpm, sample.right_rpm), (0, 0))
+        sample = parse_sample(rpm_table(1500, left='---', right=75))
+        self.assertEqual((sample.left_rpm, sample.right_rpm), (None, 75))
+        for value in ('NaN', 'inf', '60.5', '10000', '-10000', '60x'):
+            self.assertIsNone(parse_sample(rpm_table(1600, left=value)))
+
+    def test_rpm_table_records_both_wheels_with_same_timestamp_as_error(self):
+        recorder = self.recorder()
+        recorder.feed(rpm_table(1000, '-14.9', left=60, right=75))
+        recorder.feed(rpm_table(1100, '---', 'READ_COLOR', left=0, right=0))
+        recorder.feed(rpm_table(1200, '+0.0', left=-4, right=65))
+        recorder.feed(rpm_table(1300, left='---', right=70))
+        self.assertEqual(recorder.rpm_samples, 4)
+        recorder.close()
+        errors = read_csv(recorder.directory / 'e2_1.csv')
+        wheels = read_csv(recorder.directory / 'wheel_speeds_1.csv')
+        self.assertEqual([r['time_s'] for r in errors], [r['time_s'] for r in wheels])
+        self.assertEqual([r['e2_mm'] for r in errors], ['-14.9', '', '0.0', '2.5'])
+        self.assertEqual([r['left_rpm'] for r in wheels], ['60', '0', '-4', ''])
+        self.assertEqual([r['right_rpm'] for r in wheels], ['75', '0', '65', '70'])
+
+    def test_estimator_table_parser_and_recording(self):
+        sample = parse_sample(estimator_table(1000, '-14.9', left=71, right=-4))
+        self.assertEqual((sample.e2_mm, sample.e3_rad, sample.omega_r_rad_s),
+                         (-14.9, .125, -.5))
+        self.assertEqual((sample.left_rpm, sample.right_rpm), (71, -4))
+        for value in ('nan', 'inf', '0.125', '+0.12', '+10.000', '-10.000'):
+            self.assertIsNone(parse_sample(estimator_table(1000, e3=value)))
+            self.assertIsNone(parse_sample(estimator_table(1000, omega_r=value)))
+        recorder = self.recorder()
+        recorder.feed(estimator_table(1000, '-14.9'))
+        recorder.feed(estimator_table(1100, '---', '---', '---', state='WHITE_PAUSE'))
+        recorder.feed(rpm_table(1200))  # Firmware cũ không có estimator.
+        recorder.close()
+        errors = read_csv(recorder.directory / 'e2_1.csv')
+        self.assertEqual([r['e3_rad'] for r in errors], ['0.125', '', ''])
+        self.assertEqual([r['omega_r_rad_s'] for r in errors], ['-0.500', '', ''])
+        self.assertEqual([r['time_s'] for r in errors], ['0.000', '0.100', '0.200'])
+        render_run(recorder.directory, recorder.index)
+        self.assertTrue((recorder.directory / 'e2_1.png').is_file())
+
+    def test_full_data_csv_preserves_all_uart_columns_and_text(self):
+        recorder = self.recorder()
+        row = estimator_table(1000, '-14.9', left=71, right=-4)
+        missing = ('1100 ||| --- 2000 --- 0 4095 ||| WHITE_PAUSE --- --- --- '
+                   '||| 0 --- ||| --- --- --- --- NONE 0/10')
+        lines = [
+            'ROBOT INIT',
+            'ms ||| T1 T2 T3 T4 T5 ||| STATE e2(mm) e3(rad) omega_R(rad/s)',
+            row, row,  # Giữ cả dòng trùng trong bản ghi đầy đủ.
+            '  FORK SELECT BLUE, "RIGHT"  ',
+            'WARN ADC READ FAIL; RETRY',
+            missing,
+            '1200 ||| damaged frame',
+            '',
+            'ROBOT INIT',  # Giữ cả mốc kết thúc phiên khi MCU reset.
+        ]
+        with redirect_stdout(io.StringIO()) as output:
+            for line in lines:
+                recorder.feed(line + '\r\n')
+        self.assertEqual(output.getvalue(), '\n'.join(lines) + '\n')
+        recorder.close()
+        rows = read_csv(recorder.directory / 'data.csv')
+        self.assertEqual([r['uart_line'] for r in rows], lines)
+        self.assertEqual(rows[2], {
+            'time_s': '0.000', 'mcu_ms': '1000', 'record_type': 'sample',
+            'state': 'RUN_TO_END',
+            'T1': '1000', 'T2': '2000', 'T3': '3000', 'T4': '4000', 'T5': '4095',
+            'e2_mm': '-14.9', 'e3_rad': '0.125', 'omega_r_rad_s': '-0.500',
+            'left_rpm': '71', 'right_rpm': '-4',
+            'color_r': '1234', 'color_g': '5678', 'color_b': '21074',
+            'color_clear': '40000', 'color': 'BLUE', 'color_confirm': '10/10',
+            'uart_line': row,
+        })
+        self.assertEqual(rows[3]['time_s'], '0.000')
+        self.assertEqual(rows[4]['record_type'], 'text')
+        self.assertEqual(rows[4]['time_s'], '')
+        self.assertEqual(rows[6]['time_s'], '0.100')
+        for field in ('T1', 'T3', 'e2_mm', 'e3_rad', 'omega_r_rad_s',
+                      'right_rpm', 'color_r', 'color_g', 'color_b', 'color_clear'):
+            self.assertEqual(rows[6][field], '')
+        self.assertEqual(rows[6]['T4'], '0')
+        self.assertEqual(rows[6]['left_rpm'], '0')
+        self.assertEqual(rows[7]['record_type'], 'text')
+        self.assertEqual(recorder.samples, 2)
+        self.assertTrue(recorder.done)
+
+    def test_full_data_csv_preserves_older_formats_and_timestamp_reset(self):
+        recorder = self.recorder()
+        lines = [table(1000), frame(1100), rpm_table(100)]
+        for line in lines:
+            recorder.feed(line)
+        recorder.close()
+        rows = read_csv(recorder.directory / 'data.csv')
+        self.assertEqual([r['uart_line'] for r in rows], lines)
+        self.assertEqual([r['time_s'] for r in rows], ['0.000', '0.100', ''])
+        self.assertEqual(rows[0]['left_rpm'], '')
+        self.assertEqual(rows[0]['T1'], '1000')
+        self.assertEqual(rows[1]['T1'], '')
+        self.assertEqual(rows[1]['left_rpm'], '60')
+        self.assertEqual(rows[1]['e3_rad'], '')
+        self.assertTrue(recorder.done)
 
     def test_one_session_and_numbering(self):
         recorder = self.recorder()
@@ -186,13 +306,13 @@ class TelemetryTests(unittest.TestCase):
         stream.__enter__ = mock.Mock(return_value=stream)
         stream.__exit__ = mock.Mock(return_value=False)
         stream.read.side_effect = [
-            (frame(1000) + '\nSTATE STOP_LOAD\n' +
-             frame(1100, valid=0, phase=1) + '\nC,1200,').encode(),
+            (rpm_table(1000) + '\nSTATE STOP_LOAD\n' +
+             rpm_table(1100, '---', 'STOP_LOAD', left=5, right=4) + '\n1200 |||').encode(),
             serial.SerialException('device disconnected'),
             b'',  # Timeout UART thông thường không được kết thúc phiên ghi.
             ('garbled fragment\nSTATE READ_COLOR\n' +
-             frame(4100, valid=0, phase=2, left=0, right=0) +
-             '\nSTATE RUN_TO_FORK\n' + frame(4200, phase=3) + '\nSTATE STOP_END\n').encode(),
+             rpm_table(4100, '---', 'READ_COLOR', left=0, right=0) +
+             '\nSTATE RUN_TO_FORK\n' + rpm_table(4200, state='RUN_TO_FORK') + '\nROBOT INIT\n').encode(),
         ]
         with (mock.patch.object(sys, 'argv', ['record_run.py', '--port', '/dev/test',
                                              '--output', str(self.root)]),
@@ -207,12 +327,17 @@ class TelemetryTests(unittest.TestCase):
         wheels = read_csv(self.root / 'run_1/wheel_speeds_1.csv')
         self.assertEqual([r['time_s'] for r in errors], ['0.000', '0.100', '3.100', '3.200'])
         self.assertEqual(len(wheels), 4)
+        self.assertEqual([r['left_rpm'] for r in wheels], ['60', '5', '0', '60'])
+        self.assertEqual([r['right_rpm'] for r in wheels], ['75', '4', '0', '75'])
+        data = read_csv(self.root / 'run_1/data.csv')
+        self.assertEqual(sum(r['record_type'] == 'sample' for r in data), 4)
+        self.assertTrue(any(r['uart_line'] == 'garbled fragment' for r in data))
         render.assert_called_once_with(self.root / 'run_1', 1)
 
-    def test_exactly_four_files_and_combined_rpm_plot(self):
+    def test_exactly_five_files_and_combined_rpm_plot(self):
         recorder = self.recorder()
-        recorder.feed(frame(1000))
-        recorder.feed(frame(1100, left=65, right=70))
+        recorder.feed(rpm_table(1000))
+        recorder.feed(rpm_table(1100, left=65, right=70))
         recorder.close()
         with mock.patch.dict(os.environ, {'MPLCONFIGDIR': str(self.root / 'cache')}):
             import matplotlib
@@ -231,7 +356,7 @@ class TelemetryTests(unittest.TestCase):
             finally:
                 plt.close('all')
         self.assertEqual({p.name for p in recorder.directory.iterdir()}, {
-            'e2_1.csv', 'wheel_speeds_1.csv', 'e2_1.png', 'wheel_speeds_1.png',
+            'data.csv', 'e2_1.csv', 'wheel_speeds_1.csv', 'e2_1.png', 'wheel_speeds_1.png',
         })
         for name in ('e2_1.png', 'wheel_speeds_1.png'):
             self.assertTrue((recorder.directory / name).read_bytes().startswith(b'\x89PNG\r\n\x1a\n'))

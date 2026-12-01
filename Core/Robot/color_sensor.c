@@ -7,7 +7,6 @@
 /* TCS34725/TCS34727: HAL yêu cầu địa chỉ I2C 7 bit được dịch trái. */
 #define TCS_ADDR            (0x29U << 1)
 #define TCS_CMD             0x80U
-#define TCS_AUTO_INCREMENT  0x20U
 #define TCS_REG_ENABLE      0x00U
 #define TCS_REG_ATIME       0x01U
 #define TCS_REG_CONTROL     0x0FU
@@ -95,6 +94,7 @@ ColorSensorStatus ColorSensor_Read(ColorSensorSample *sample)
 {
   uint8_t status = 0U;
   uint8_t raw[8];
+  uint8_t verified[8];
 
   if (sample == NULL)
   {
@@ -113,13 +113,31 @@ ColorSensorStatus ColorSensor_Read(ColorSensorSample *sample)
     return COLOR_SENSOR_NOT_READY;
   }
 
-  /* Một lần truyền auto-increment đọc C, R, G, B dưới dạng word little-endian. */
-  if (HAL_I2C_Mem_Read(&hi2c1, TCS_ADDR,
-                       TCS_CMD | TCS_AUTO_INCREMENT | TCS_REG_CDATA,
-                       I2C_MEMADD_SIZE_8BIT, raw, sizeof(raw),
-                       I2C_TIMEOUT_MS) != HAL_OK)
+  /* Đọc riêng từng địa chỉ 0x14..0x1B bằng giao dịch một byte. Tránh đường
+     nhận nhiều byte có thể lặp byte cuối, làm B thành 0x9797 thay vì 0x0097.
+     Vẫn đọc đủ byte cao thật, kể cả khi giá trị kênh lớn hơn 255. */
+  for (uint32_t index = 0U; index < sizeof(raw); ++index)
   {
-    return COLOR_SENSOR_DATA_READ_ERROR;
+    if (Tcs_Read((uint8_t)(TCS_REG_CDATA + index), &raw[index]) != HAL_OK)
+    {
+      return COLOR_SENSOR_DATA_READ_ERROR;
+    }
+  }
+
+  /* Các giao dịch rời có thể đi qua thời điểm cập nhật kết quả ADC. Chỉ
+     công bố snapshot khi hai lượt đọc liên tiếp giống nhau; khác nhau thì
+     chờ lần gọi sau, không ghép dữ liệu từ hai lần tích phân vào một mẫu.
+     Chỉ thực hiện khi đọc màu, motor robot đã dừng. */
+  for (uint32_t index = 0U; index < sizeof(verified); ++index)
+  {
+    if (Tcs_Read((uint8_t)(TCS_REG_CDATA + index), &verified[index]) != HAL_OK)
+    {
+      return COLOR_SENSOR_DATA_READ_ERROR;
+    }
+    if (verified[index] != raw[index])
+    {
+      return COLOR_SENSOR_NOT_READY;
+    }
   }
 
   sample->clear = (uint16_t)raw[0] | ((uint16_t)raw[1] << 8);

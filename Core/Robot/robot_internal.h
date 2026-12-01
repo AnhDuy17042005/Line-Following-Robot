@@ -28,12 +28,13 @@ bool LineError_CalculateRange(const uint16_t values[LINE_SENSOR_COUNT],
 void ForkNavigation_Reset(void);
 bool ForkNavigation_PatternConfirmed(const uint16_t values[LINE_SENSOR_COUNT]);
 void ForkNavigation_Begin(void);
-/* Selection remains active after acquisition until Reset(). */
-bool ForkNavigation_IsActive(void);
+
 /* Mẫu thiếu/trễ không được nối hai chuỗi xác nhận nhánh thành một. */
 void ForkNavigation_InvalidateSample(void);
-/* A successful result is a real, centre-referenced group measurement
-   in metres (LEFT positive), including when only T3 sees the line. */
+/*
+ * Kết quả true có thể là handoff T3 tổng hợp.
+ * Chỉ đưa mẫu có estimatorSampleValid=true vào bộ ước lượng.
+ */
 bool ForkNavigation_Calculate(const uint16_t values[LINE_SENSOR_COUNT],
                               bool turnLeft, float *errorMeters,
                               bool *selectedSideSeen, bool *branchAcquired,
