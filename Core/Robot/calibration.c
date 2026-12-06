@@ -13,9 +13,8 @@
 #define CAL_COMMITTED 0xA55AU
 /* Two stationary surfaces, as in the reference AGV calibration. */
 #define CAL_SAMPLE_INTERVAL_MS 50U
-#define CAL_SAMPLE_AVERAGES 36U
 #define CAL_STABLE_SAMPLES 200U
-#define CAL_STABLE_RANGE 50U
+#define CAL_STABLE_RANGE 150U
 
 #define CAL_MIN_SPAN 25U
 #define CAL_SURFACE_TIMEOUT_MS 30000U
@@ -233,32 +232,20 @@ static void Calibration_BeginSurface(CalibrationSurface nextSurface)
       "CAL BLACK: COVER ALL 5 WITH WIDE BLACK PATCH; HOLD STILL; LED FAST\r\n");
 }
 
-/* Average fresh scans only during calibration, without changing the ADC
- * driver or the measurements used by the running robot. A failed/railed
- * scan invalidates the entire candidate window, not just its counter. */
-static bool Calibration_ReadAveraged(uint16_t values[LINE_SENSOR_COUNT])
+/* Một lần quét 5 mắt cho mỗi mẫu 50 ms. Lỗi đọc hoặc ADC chạm biên
+ * làm lại toàn bộ cửa sổ ổn định của bề mặt hiện tại. */
+static bool Calibration_ReadSample(uint16_t values[LINE_SENSOR_COUNT])
 {
-  uint32_t sum[LINE_SENSOR_COUNT] = {0U};
-  for (uint32_t sample = 0U; sample < CAL_SAMPLE_AVERAGES; ++sample)
+  if (!LineSensor_Read(values))
   {
-    uint16_t raw[LINE_SENSOR_COUNT];
-    if (!LineSensor_Read(raw))
-    {
-      return false;
-    }
-    for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
-    {
-      if (raw[index] == 0U || raw[index] >= 4095U)
-      {
-        return false;
-      }
-      sum[index] += raw[index];
-    }
+    return false;
   }
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    values[index] = (uint16_t)((sum[index] + CAL_SAMPLE_AVERAGES / 2U) /
-                                CAL_SAMPLE_AVERAGES);
+    if (values[index] == 0U || values[index] >= 4095U)
+    {
+      return false;
+    }
   }
   return true;
 }
@@ -357,7 +344,7 @@ CalibrationStatus Calibration_Task(void)
   nextSampleMs = nowMs + CAL_SAMPLE_INTERVAL_MS;
 
   uint16_t values[LINE_SENSOR_COUNT];
-  if (!Calibration_ReadAveraged(values))
+  if (!Calibration_ReadSample(values))
   {
     Calibration_ResetWindow();
     return status;

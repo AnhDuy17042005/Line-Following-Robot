@@ -5,13 +5,16 @@
 1. Mở terminal tại thư mục `LineRobot`, kết nối ST-Link và build/nạp preset
    **`robot`** theo lệnh bên dưới. Preset `test-sensor` chỉ dùng kiểm tra cảm biến.
 2. Mở UART ở **115200 baud** để theo dõi trạng thái. Sau khi nạp, bấm
-   **RESET STM32**, quét cả 5 mắt qua nền trắng và line đen trong **10 giây**,
-   rồi chờ `LINE CAL SAVED`. Xe vẫn đứng yên sau khi lưu hiệu chuẩn.
+   **RESET STM32**, giữ cả 5 mắt đứng yên trên nền trắng khoảng **10 giây**;
+   khi có `CAL WHITE READY`, chuyển sang mảng đen rộng phủ cả 5 mắt và giữ
+   yên khoảng **10 giây** nữa. Chờ `LINE CAL SAVED`; xe vẫn đứng yên.
 3. **Tắt hẳn nguồn điều khiển**, đặt T3 giữa vạch xuất phát rồi bật nguồn lại.
    Ngắt cả nguồn cấp từ USB/ST-Link nếu chúng còn nuôi STM32. Khi UART báo
    `LINE CAL: LOADED FROM FLASH; ROBOT READY`, xe tự chạy khi thấy line;
    không cần gửi lệnh UART hay bấm nút Start.
-4. Xe chạy đến vị trí lấy hàng ở tốc độ thường **0.35 m/s**, không giảm tốc.
+4. Khi thấy line hợp lệ đầu tiên, xe tăng tốc êm từ **0.20 lên 0.35 m/s
+   trong 1 giây**, rồi giữ 0.35 m/s đến vị trí lấy hàng; không giảm tốc theo
+   quãng đường.
    Khi **S2, S3, S4 cùng thấy đen trong 3 mẫu liên tiếp**, xe dừng tại vạch ngang tải hàng
    (dài **50 mm**, rộng **26 mm**); không dùng mốc encoder để quyết định dừng.
    Khi UART báo `READ_COLOR`, đặt hàng để cảm biến đọc màu. Sau **10 mẫu hợp lệ
@@ -26,18 +29,27 @@
 ## Luồng nhiệm vụ và điều kiện dừng
 
 1. **Khởi động:** khởi tạo motor/PWM, encoder, ADC, I2C và UART. Motor chưa chạy.
-   Nếu thiếu dữ liệu calibration hợp lệ, xe thu dữ liệu trong 10 giây, lưu
+   Nếu thiếu dữ liệu calibration hợp lệ, xe đo hai bề mặt khoảng 10 giây mỗi mặt, lưu
    Flash rồi đứng chờ tắt/bật nguồn. RESET chân buộc calibration lại.
-2. **Chờ line đầu tiên (`RUN_TO_LOAD`):** mỗi tick 10 ms đọc encoder và quét
-   5 kênh ADC. Chuẩn hóa mỗi mắt về 0–1 bằng dữ liệu trắng/đen đã lưu.
-   Line hợp lệ khi tổng tín hiệu ít nhất 0.50 hoặc có một mắt đạt 0.10
-   với chênh lệch ADC so với trắng ít nhất 100. Khi chưa có line, xe tiếp
-   tục đọc và chưa phát lệnh PWM; mẫu line hợp lệ đầu tiên bắt đầu hành trình.
-3. **Bám line:** tính trung bình trọng số tại các vị trí −30, −15, 0, 15,
-   30 mm để lấy `e2`. Dùng encoder tích lũy đủ 12 mm thì cập nhật `e3`;
+2. **Chờ line đầu tiên (`RUN_TO_LOAD`):** mỗi tick 10 ms đọc encoder và lấy
+   36 lượt quét của 5 kênh ADC. Giá trị trung bình dùng cho calib/UART; tín hiệu
+   bám line được chuẩn hóa trực tiếp từ tổng 36 mẫu theo thang 0–1000 bằng dữ liệu
+   trắng/đen đã lưu.
+   Line hợp lệ khi ít nhất một mắt đạt tín hiệu chuẩn hóa 350/1000, hoặc khi
+   vạch yếu chỉ xuất hiện ở 1–2 mắt với tín hiệu ≥ 100/1000 và chênh lệch
+   với mốc trắng ≥ 100 ADC. Khi chưa có line, xe tiếp tục đọc và chưa phát
+   lệnh PWM; mẫu line hợp lệ đầu tiên bắt đầu hành trình.
+3. **Bám line:** mỗi mắt đóng góp `max(tín hiệu chuẩn hóa − 50, 0)`;
+   tính trung bình trọng số nguyên tại các vị trí −2000, −1000, 0, 1000, 2000
+   (mỗi 1000 tương ứng 15 mm) để lấy vị trí line tức thời. Lọc vị trí này bằng
+   EMA hệ số 0.55 rồi đổi sang mét để lấy `e2`;
+   mẫu đầu tiên sau mất line hoặc đổi giữa 5 mắt và cặp mắt nhánh dùng ngay
+   vị trí tức thời. Dùng encoder tích lũy đủ 12 mm thì cập nhật `e3`;
    đủ `N+1` mẫu góc tiếp tuyến (hiện tại `N=1`, tức 2 mẫu) mới có ước lượng
    `omega_R`. Lyapunov tính yaw,
-   phân bổ RPM hai bánh, hai PI tính PWM. Tốc độ thường hiện tại 0.35 m/s.
+   phân bổ RPM hai bánh, hai PI tính PWM. Trong giây đầu của `RUN_TO_LOAD`,
+   tốc độ tham chiếu tăng theo hàm smoothstep từ 0.20 lên 0.35 m/s; thời gian
+   chờ line không tính vào giây này. Sau đó tốc độ thường là 0.35 m/s.
 4. **Tải hàng (`STOP_LOAD`):** chỉ khi đang `RUN_TO_LOAD`, S2/S3/S4 cùng
    có tín hiệu ≥ 0.50 trong 3 mẫu liên tiếp thì dừng, reset controller. Chờ hai bánh có
    |RPM| < 4.6 trong 10 mẫu và thời gian dừng ít nhất 150 ms rồi đọc màu.
@@ -50,7 +62,8 @@
    mắt trong hoặc S3 bắt được line trong 1 mẫu thì trở lại 5 mắt,
    chuyển `RUN_TO_END`. Không có timeout tự dừng trong nhánh.
 7. **Dừng trắng tạm thời:** áp dụng trong `RUN_TO_LOAD`, `RUN_TO_FORK`,
-   `FORK`, `RUN_TO_END`. Cả 5 mắt ≤ 0.20 trong 5 mẫu liên tiếp thì dừng;
+   `FORK`, `RUN_TO_END`. Cả 5 mắt ≤ 0.20 và không có vạch yếu tập trung ở
+   1–2 mắt trong 5 mẫu liên tiếp thì dừng;
    vẫn đọc ADC mỗi tick và tự chạy lại khi nhận line hợp lệ. Không chốt
    trạng thái hoàn tất. Trong lúc tải hàng/đọc màu, xe vẫn giữ dừng để hoàn
    thành việc xác nhận hàng trước khi bám line tiếp.
@@ -84,6 +97,7 @@ mang reference cua cũ sang line mới. `RUN_TO_LOAD`, `RUN_TO_FORK` và
 xe lên line của nhánh muốn đi tiếp. Màu hàng đã xác nhận và calibration
 vẫn được giữ. Khi xe chạy bình thường qua nhánh, lựa chọn đỏ/trái,
 xanh/phải và thuật toán bắt nhánh vẫn hoạt động như trước.
+Nếu dừng trắng ở `RUN_TO_LOAD`, lần bắt line lại tăng tốc từ 0.20 m/s.
 
 Dừng trắng chỉ làm tạm ngừng chuyển động; không khởi động lại nhiệm vụ
 hoặc đọc lại hàng. Trở lại ngay vạch tải hàng khi chưa lấy hàng vẫn kích
@@ -142,18 +156,16 @@ st-flash --reset write build/robot/LineRobot.bin 0x08000000
 
 ### Hiệu chuẩn cảm biến line
 
-Sau khi nạp firmware robot, đặt 5 mắt TCRT5000 ở độ cao vận hành và bấm
-**RESET STM32**. Trong 10 giây LED PC13 nhấp nháy mỗi 250 ms; dịch xe ngang
-qua lại để từng mắt nhìn thấy cả nền trắng và vạch đen. Motor giữ dừng.
-UART in tiến độ `CAL 1s/10s OK=.../5 WHITE=... BLACK=...` mỗi giây. Khi hiệu chuẩn
-thành công, LED sáng liên tục và UART in `CAL DONE OK=5/5 WHITE=... BLACK=...`
-cùng `LINE CAL SAVED`.
-Robot tiếp tục đứng chờ. Nếu LED tắt và UART báo
-`LINE CAL FAILED`, kiểm tra vị trí các mắt rồi bấm RESET để thử lại.
-
-Thời gian hiệu chuẩn là **10 giây** theo `CAL_DURATION_MS` trong
-`calibration.c`; thông báo mở đầu và tiến độ `CAL .../10s` cùng ghi 10 giây.
-Dùng thông báo lưu thành công để xác nhận hoàn tất.
+Sau khi nạp firmware robot, đặt cả 5 mắt TCRT5000 trên nền trắng ở độ cao
+vận hành rồi bấm **RESET STM32**. Giữ nguyên vị trí khi LED PC13 nháy chậm.
+Khi UART báo `CAL WHITE READY`, đặt một mảng đen rộng dưới cả 5 mắt và giữ
+yên khi LED nháy nhanh. Mỗi bề mặt cần 200 mẫu ổn định, cách nhau 50 ms
+(khoảng 10 giây); mỗi mẫu là **trung bình 36 lượt quét 5 kênh ADC**. Dao động
+từng mắt trong cửa sổ không được vượt 150 ADC và từng mẫu đen phải cao hơn mốc trắng của
+cùng mắt ít nhất 25 ADC. Mẫu lỗi làm đếm lại; mỗi pha có hạn 30 giây.
+Motor giữ dừng suốt quá trình. UART in `CAL ... STABLE=.../200` mỗi giây;
+thành công sẽ có `CAL DONE OK=5/5 WHITE=... BLACK=...` và `LINE CAL SAVED`.
+Nếu báo `LINE CAL FAILED`, kiểm tra vị trí các mắt rồi bấm RESET để thử lại.
 
 Sau đó **tắt nguồn điều khiển**, đặt đầu dò vào vạch bắt đầu và bật lại
 nguồn điều khiển. Firmware đọc dữ liệu hiệu chuẩn từ hai trang Flash cuối,
@@ -179,10 +191,11 @@ Bộ ước lượng dùng RPM **đo từ encoder**, tích lũy đủ `12 mm` m�
 `e3`. Khi bám line thông thường, `omega_ref` bằng 0 cho tới khi có `N+1`
 mẫu góc tiếp tuyến. Cấu hình đang dùng `N = 1`, tức 2 mẫu; trước đó dùng
 `N = 8`. Chu kỳ 10 ms, tốc độ 0.35 m/s lý tưởng cho khoảng 4 tick/mẫu e3.
-Cấu hình hiện tại đặt tốc độ thường **0.35 m/s**, `zeta = 0.69` và
-`LYAP_TP_S = 1.35 s` trong `Core/Robot/lyapunov.c`. Tần số tự nhiên được tính
+Cấu hình hiện tại đặt tốc độ thường **0.35 m/s**, `zeta = 0.69`,
+`LYAP_TP_S = 1.1 s`, `N = 1` và `LYAP_WR_FILTER_TAU_S = 0.2 s` trong
+`Core/Robot/lyapunov.c`. Tần số tự nhiên được tính
 tự động theo Mục 6.2.5: `wn = pi / (Tp * sqrt(1 - zeta^2))`,
-cho `wn ≈ 3.21508 rad/s`, không phụ thuộc vận tốc xe.
+cho `wn ≈ 3.946 rad/s`, không phụ thuộc vận tốc xe.
 Chỉnh thời gian đạt đỉnh bằng `LYAP_TP_S > 0`.
 Gain được tính theo `k1 = wn^2 / vRef^2`, `k2 = 2*zeta*wn`;
 `vRef` vẫn có giới hạn dưới `0.05 m/s` để tránh chia cho 0.
@@ -244,11 +257,12 @@ UART hiển thị bảng mỗi **100 ms**, theo cách chia cột của `Tests/te
 ```
 
 - `ms`: thời gian STM32 từ lúc khởi động, dùng khi ghi dữ liệu.
-- `T1..T5`: ADC thô của 5 mắt, có trong mỗi hàng; T1 bên phải, T5 bên trái.
+- `T1..T5`: ADC của 5 mắt sau khi lấy trung bình 36 lượt quét, có trong mỗi hàng;
+  T1 bên phải, T5 bên trái.
 - `STATE`: tên pha `RUN_TO_LOAD`, `STOP_LOAD`, `READ_COLOR`, `RUN_TO_FORK`,
   `FORK`, `RUN_TO_END`; `WAIT_LINE` khi chưa bắt được line đầu tiên,
   `WHITE_PAUSE` khi đã dừng tạm do 5 mắt trắng.
-- `e2(mm)`: sai số đang dùng để điều khiển, hiển thị trực tiếp theo mm,
+- `e2(mm)`: sai số đã lọc EMA đang dùng để điều khiển, hiển thị theo mm,
   dương về trái, âm về phải. Ví dụ `-14.9` là −14.9 mm. Trong `FORK`, đây
   là sai số do module chọn nhánh cung cấp. Mẫu không hợp lệ hiển thị `---`.
 - `e3(rad)`: góc sai số ước lượng, đơn vị radian, hiển thị 3 chữ số thập phân.
@@ -430,7 +444,8 @@ UART vẫn in `CAL LOADED ... WHITE=... BLACK=...`. Nếu line thường rộng
 3 mẫu chỉ lọc xung thoáng qua, không khắc phục sai lệch liên tục.
 
 Trong mọi pha đang chạy, khi cả 5 tín hiệu cảm biến đều ở mức trắng chuẩn
-hóa `≤ 0.20` trong **5 chu kỳ điều khiển liên tiếp**, robot dừng tạm và
+hóa `≤ 0.20` và không có vạch yếu tập trung ở 1–2 mắt trong
+**5 chu kỳ điều khiển liên tiếp**, robot dừng tạm và
 báo `WHITE PAUSE 5/5; WAITING FOR LINE`. Trong 4 chu kỳ chờ xác nhận, xe
 giữ PWM trước đó; không đặt tốc độ tiến thêm hoặc giảm tốc. Một mắt hết
 trắng, lỗi đọc ADC hoặc mất nhịp điều khiển sẽ xóa bộ đếm xác nhận. Sau khi

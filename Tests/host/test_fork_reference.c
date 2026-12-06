@@ -55,7 +55,8 @@ static void blue_log_wrong_direction_regression(void)
       float corrected=ForkNavigation_UpdateYaw(
           sign*errors[i],true,mirror!=0,0,0,.01f);
       assert(corrected*sign < -1.0f);
-      near(LineLyapunov_GetOmegaRef(),-sign*.525f,1e-6f);
+      near(LineLyapunov_GetOmegaRef(),
+           -sign*ROBOT_CRUISE_SPEED_MPS*FORK_INITIAL_CURVATURE_INV_M,1e-6f);
       near(LineLyapunov_GetE3(),saved.e3,0);
     }
   }
@@ -70,7 +71,8 @@ static void release_on_five_eye_handoff(void)
     Robot_EnterPhase(RUN_TO_FORK);
     pattern(1,1,0,1,1); tick();
     assert(process.phase==FORK);
-    const float fixed=(left ? 1.f : -1.f)*.525f;
+    const float fixed=(left ? 1.f : -1.f)*
+                      ROBOT_CRUISE_SPEED_MPS*FORK_INITIAL_CURVATURE_INV_M;
     for (unsigned i=0;i<40U;++i)
     {
       tick(); assert(process.phase==FORK);

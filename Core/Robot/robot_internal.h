@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define LINE_SENSOR_COUNT 5U
+#define LINE_ADC_OVERSAMPLE 36U
 #define CONTROL_PERIOD_S 0.01f
 #define ROBOT_CRUISE_SPEED_MPS 0.35f
 #define WHEEL_SPACING_M 0.190f
@@ -13,9 +14,16 @@
 
 bool LineSensor_Init(void);
 bool LineSensor_Read(uint16_t values[LINE_SENSOR_COUNT]);
+/* Cùng một đợt DMA: values để calib/UART, sums để chuẩn hóa không mất phần lẻ. */
+bool LineSensor_ReadWithSums(uint16_t values[LINE_SENSOR_COUNT],
+                             uint32_t sums[LINE_SENSOR_COUNT]);
 
 bool LineError_Calculate(const uint16_t values[LINE_SENSOR_COUNT],
                          float *errorMeters);
+bool LineError_CalculateSums(const uint32_t sums[LINE_SENSOR_COUNT],
+                             float *errorMeters);
+bool LineError_HasPartialLine(const uint16_t values[LINE_SENSOR_COUNT]);
+void LineError_ResetFilter(void);
 bool LineError_SetCalibration(const uint16_t white[LINE_SENSOR_COUNT],
                               const uint16_t black[LINE_SENSOR_COUNT]);
 /* Các hàm hỗ trợ sensor đã calibration, dùng chung cho module điều hướng nhánh rẽ. */

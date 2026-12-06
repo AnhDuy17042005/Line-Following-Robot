@@ -85,6 +85,13 @@ CalibrationStatus Calibration_Task(void) { return CALIBRATION_SAVED; }
 bool LineSensor_Init(void) { return true; }
 bool LineSensor_Read(uint16_t v[LINE_SENSOR_COUNT])
 { memcpy(v, adc, sizeof(adc)); return adcOk; }
+bool LineSensor_ReadWithSums(uint16_t v[LINE_SENSOR_COUNT],
+                             uint32_t sums[LINE_SENSOR_COUNT])
+{
+  if (!LineSensor_Read(v)) return false;
+  for (uint32_t i=0U; i<LINE_SENSOR_COUNT; ++i) sums[i]=(uint32_t)v[i]*LINE_ADC_OVERSAMPLE;
+  return true;
+}
 bool Motor_Init(void) { stopped = true; driveLeft = driveRight = 0; return true; }
 void Motor_Stop(void) { stopped = true; ++stopCalls; driveLeft = driveRight = 0; }
 void Motor_ResetDistance(void) { distance = 0; }
@@ -316,10 +323,122 @@ static void fork_inner_capture(void)
     }
   }
 }
+static void line_soft_weighting(void)
+{
+  setup();
+  float error;
+  pattern(0,0,0,0,0);
+  for (unsigned i=0U; i<LINE_SENSOR_COUNT; ++i) adc[i]=1400U;
+  assert(!LineError_Calculate(adc,&error)); /* Nhiều mắt yếu không tạo line giả. */
+  pattern(0,0,0,0,0);
+  adc[2]=1699U;
+  assert(LineError_Calculate(adc,&error)); /* Vạch yếu tập trung ở T3. */
+  near(error,0.0f,1e-7f);
+  adc[2]=1700U; /* Đúng ngưỡng 0.35. */
+  assert(LineError_Calculate(adc,&error));
+  near(error,0.0f,1e-7f);
+
+  adc[2]=3000U;
+  adc[4]=1400U; /* Mắt yếu vẫn đóng góp phần vượt sàn 0.05. */
+  assert(LineError_Calculate(adc,&error));
+  /* Repo mẫu cắt phần lẻ tại vị trí nguyên và sau EMA: 272 -> 149 units. */
+  near(error,149.0f*.000015f,1e-7f);
+  adc[4]=1080U; /* Dưới sàn 0.05 thì không đóng góp vị trí. */
+  assert(LineError_Calculate(adc,&error));
+  near(error,67.0f*.000015f,1e-7f);
+
+  pattern(0,0,0,1,0);
+  adc[4]=1400U;
+  assert(LineError_CalculateRange(adc,3U,4U,&error));
+  near(error,(15.0f*.95f+30.0f*.15f)/1.10f*.001f,1e-7f);
+  /* Đổi lại 5 mắt và mất line phải bỏ lịch sử của cặp mắt nhánh. */
+  pattern(0,0,1,0,0);
+  assert(LineError_Calculate(adc,&error));
+  near(error,0.0f,1e-7f);
+  pattern(0,0,0,0,0);
+  assert(!LineError_Calculate(adc,&error));
+  pattern(0,0,0,0,1);
+  assert(LineError_Calculate(adc,&error));
+  near(error,.030f,1e-7f);
+}
+static void line_sum_precision(void)
+{
+  setup();
+  const uint16_t white[LINE_SENSOR_COUNT]={1000,1000,1000,1000,1000};
+  const uint16_t black[LINE_SENSOR_COUNT]={3025,3025,3025,3025,3025};
+  assert(LineError_SetCalibration(white,black));
+  const uint16_t rounded[LINE_SENSOR_COUNT]={1000,1000,3025,1708,1000};
+  const uint32_t sums[LINE_SENSOR_COUNT]={36000,36000,3025U*36U,1708U*36U+35U,36000};
+  float error;
+  /* Phần lẻ của tổng ADC nâng T4 từ 349 lên 350/1000. */
+  assert(LineError_Calculate(rounded,&error));
+  near(error,.003585f,1e-7f);
+  LineError_ResetFilter();
+  assert(LineError_CalculateSums(sums,&error));
+  near(error,.003600f,1e-7f);
+}
+static void weak_line_recovery(void)
+{
+  setup();
+  const uint16_t white[LINE_SENSOR_COUNT]={43,74,79,83,85};
+  const uint16_t black[LINE_SENSOR_COUNT]={2938,2997,2890,2910,3107};
+  const uint16_t weakSamples[][LINE_SENSOR_COUNT]={
+    {109,109,527,95,106}, /* run_3: 0.1 s, T3 yếu */
+    {127,620,80,87,90},   /* run_3: 1.4 s, T2 yếu */
+    {66,106,607,97,108},  /* run_3: 3.6 s, T3 yếu */
+    {61,103,112,799,175}  /* run_3: 4.6 s, T4 yếu */
+  };
+  const uint16_t blank[LINE_SENSOR_COUNT]={90,100,110,100,100};
+  uint32_t sums[LINE_SENSOR_COUNT];
+  float error;
+  assert(LineError_SetCalibration(white,black));
+  for (uint32_t sample=0U; sample<sizeof(weakSamples)/sizeof(weakSamples[0]); ++sample)
+  {
+    assert(LineError_HasPartialLine(weakSamples[sample]));
+    assert(!Robot_AllSensorsWhite(weakSamples[sample]));
+    for (uint32_t i=0U; i<LINE_SENSOR_COUNT; ++i)
+      sums[i]=(uint32_t)weakSamples[sample][i]*LINE_ADC_OVERSAMPLE;
+    assert(LineError_CalculateSums(sums,&error));
+  }
+  assert(!LineError_HasPartialLine(blank));
+  assert(Robot_AllSensorsWhite(blank));
+}
+static void startup_ramp(void)
+{
+  setup();
+  pattern(0,0,0,0,0);
+  for (int i=0; i<60; ++i) tick();
+  assert(stopped && !process.distanceStarted);
+
+  pattern(0,0,1,0,0);
+  tick();
+  near((speed(setLeft) + speed(setRight)) / 2, STARTUP_SPEED_MPS, 1e-6f);
+  for (int i=0; i<49; ++i) tick();
+  tick();
+  near((speed(setLeft) + speed(setRight)) / 2,
+       (STARTUP_SPEED_MPS + ROBOT_CRUISE_SPEED_MPS) / 2.0f, 1e-6f);
+  for (int i=0; i<49; ++i) tick();
+  tick();
+  near((speed(setLeft) + speed(setRight)) / 2, .35f, 1e-6f);
+  for (int i=0; i<30; ++i) tick();
+  near((speed(setLeft) + speed(setRight)) / 2, .35f, 1e-6f);
+
+  /* Dừng trắng giữa lúc tăng tốc: lần bắt line lại khởi hành từ tốc độ thấp. */
+  setup();
+  for (int i=0; i<30; ++i) tick();
+  assert((speed(setLeft) + speed(setRight)) / 2 > STARTUP_SPEED_MPS);
+  pattern(0,0,0,0,0);
+  for (int i=0; i<5; ++i) tick();
+  assert(stopped && process.whitePaused);
+  pattern(0,0,1,0,0);
+  tick();
+  near((speed(setLeft) + speed(setRight)) / 2, STARTUP_SPEED_MPS, 1e-6f);
+}
 static void load_marker(void)
 {
   /* Không giảm tốc hoặc dừng theo các mốc quãng đường cũ. */
-  setup(); tick();
+  setup();
+  for (int i=0; i<101; ++i) tick();
   const float distances[] = {1900.0f, 2100.0f, 5000.0f};
   for (unsigned i = 0; i < sizeof(distances) / sizeof(distances[0]); ++i)
   {
@@ -383,14 +502,18 @@ static void load_marker_noise(void)
 }
 static void mission(ColorSensorColor color)
 {
-  const float expectedWn = 3.2150809f; /* Tp = 1.35 s, zeta = 0.69. */
-  setup(); tick();
+  const float expectedWn = PI_F /
+      (LYAP_TP_S * sqrtf(1.0f - LYAP_ZETA * LYAP_ZETA));
+  setup();
+  for (int i=0; i<101; ++i) tick();
   assert(process.phase == RUN_TO_LOAD && !stopped);
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
   distance = 2000;
   pattern(0,0,1,1,0); LineLyapunov_Reset(); tick();
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
-  near(yaw(), expectedWn*expectedWn/ROBOT_CRUISE_SPEED_MPS*.0075f, 1e-6f);
+  /* Bước lệch đầu tiên sau đoạn thẳng được EMA giữ 55% biên độ. */
+  near(yaw(), expectedWn*expectedWn/ROBOT_CRUISE_SPEED_MPS*
+              (.55f*.0075f), 1e-6f);
   seed_estimator(); pattern(0,1,1,1,0); confirm_load();
   assert(process.phase == STOP_LOAD && stopped); cleared();
   measuredLeft = measuredRight = 0;
@@ -746,7 +869,7 @@ static void color_init_retry(void)
 int main(void)
 {
 #ifndef ROBOT_UART_TEST_ONLY
-  allocation(); fork_inner_capture(); load_marker(); load_marker_noise(); end_white_confirmation();
+  allocation(); fork_inner_capture(); line_soft_weighting(); line_sum_precision(); weak_line_recovery(); startup_ramp(); load_marker(); load_marker_noise(); end_white_confirmation();
   mission(COLOR_SENSOR_RED); mission(COLOR_SENSOR_BLUE);
   failures();
 #endif

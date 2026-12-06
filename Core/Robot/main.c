@@ -10,6 +10,8 @@
 
 #define MOTOR_MAX_RPM 333.0f
 #define PI_F 3.14159265f
+#define STARTUP_SPEED_MPS 0.2f
+#define STARTUP_RAMP_DURATION_S 1.0f
 
 #define LOAD_BLACK_SIGNAL_MIN 0.50f
 #define LOAD_BLACK_CONFIRM_TICKS 3U
@@ -65,6 +67,7 @@ typedef struct
   uint8_t loadBlackTicks;
   bool distanceStarted;
   bool whitePaused;
+  float startupRampElapsedS;
 } RobotProcess;
 
 static volatile uint32_t controlTicks;
@@ -275,6 +278,7 @@ static void Robot_HoldDrive(const char *reason,
                             float leftRpm, float rightRpm)
 {
   LineLyapunov_Reset();
+  LineError_ResetFilter();
   ForkNavigation_InvalidateSample();
   process.endWhiteTicks = 0U;
   process.loadBlackTicks = 0U;
@@ -318,8 +322,23 @@ static bool Robot_AllocateWheelRpm(float baseSpeed, float *yawRate,
   return true;
 }
 
+/* Tăng tốc từ lúc thấy line đầu tiên. Smoothstep có gia tốc bằng 0 ở hai
+   đầu, tránh đổi gia tốc đột ngột khi chuyển sang tốc độ hành trình. */
+static float Robot_StartupSpeedMps(float elapsedSeconds)
+{
+  float progress = fminf(1.0f, fmaxf(0.0f,
+                                    elapsedSeconds / STARTUP_RAMP_DURATION_S));
+  float smooth = progress * progress * (3.0f - 2.0f * progress);
+  return STARTUP_SPEED_MPS +
+         (ROBOT_CRUISE_SPEED_MPS - STARTUP_SPEED_MPS) * smooth;
+}
+
 static bool Robot_AllSensorsWhite(const uint16_t values[LINE_SENSOR_COUNT])
 {
+  if (LineError_HasPartialLine(values))
+  {
+    return false;
+  }
   float signals[LINE_SENSOR_COUNT];
   if (!LineError_GetSignals(values, signals))
   {
@@ -403,6 +422,7 @@ static void Robot_ReadColorTask(void)
                 "CARGO BLUE\r\n");
     /* Bắt đầu lại bộ điều khiển sau khi chủ động dừng để đọc màu. */
     LineLyapunov_Reset();
+    LineError_ResetFilter();
     SpeedPi_Reset();
     ForkNavigation_Reset();
     Robot_EnterPhase(RUN_TO_FORK);
@@ -470,6 +490,7 @@ bool Robot_Init(void)
   ledTicks = 0U;
   ForkNavigation_Reset();
   LineLyapunov_Reset();
+  LineError_ResetFilter();
   SpeedPi_Reset();
   Robot_Print("ROBOT INIT\r\n");
 
@@ -552,6 +573,7 @@ void Robot_Task(void)
   processedTicks = currentTicks;
 
   uint16_t lineValues[LINE_SENSOR_COUNT];
+  uint32_t lineSums[LINE_SENSOR_COUNT];
   float errorMeters;
   float leftMeasuredRpm;
   float rightMeasuredRpm;
@@ -570,6 +592,7 @@ void Robot_Task(void)
   if (elapsedTicks != 1U && process.phase != READ_COLOR)
   {
     LineLyapunov_Reset();
+    LineError_ResetFilter();
     ForkNavigation_InvalidateSample();
     process.endWhiteTicks = 0U;
     process.loadBlackTicks = 0U;
@@ -594,7 +617,7 @@ void Robot_Task(void)
     return;
   }
 
-  if (!LineSensor_Read(lineValues))
+  if (!LineSensor_ReadWithSums(lineValues, lineSums))
   {
     Robot_HoldDrive("ADC READ FAIL", NULL, leftMeasuredRpm, rightMeasuredRpm);
     return;
@@ -610,6 +633,7 @@ void Robot_Task(void)
       ++process.endWhiteTicks;
     }
     LineLyapunov_Reset();
+    LineError_ResetFilter();
     /* Even one all-white sample breaks consecutive T3 acquisition. */
     ForkNavigation_InvalidateSample();
     if (process.distanceStarted && !process.whitePaused &&
@@ -619,6 +643,10 @@ void Robot_Task(void)
       SpeedPi_Reset();
       ForkNavigation_Reset();
       process.whitePaused = true;
+      if (process.phase == RUN_TO_LOAD)
+      {
+        process.startupRampElapsedS = 0.0f;
+      }
       robotStatus = ROBOT_STATUS_STOPPED;
       Robot_Print("WHITE PAUSE 5/5; WAITING FOR LINE\r\n");
     }
@@ -630,7 +658,7 @@ void Robot_Task(void)
 
   if (process.whitePaused)
   {
-    if (!LineError_Calculate(lineValues, &errorMeters) ||
+    if (!LineError_CalculateSums(lineSums, &errorMeters) ||
         !isfinite(leftMeasuredRpm) || !isfinite(rightMeasuredRpm))
     {
       Robot_HoldDrive("WAIT VALID LINE", lineValues,
@@ -654,6 +682,7 @@ void Robot_Task(void)
   {
     Motor_Stop();
     LineLyapunov_Reset();
+    LineError_ResetFilter();
     SpeedPi_Reset();
     process.stoppedTicks = 0U;
     process.lastColorInitMs = HAL_GetTick() - COLOR_INIT_RETRY_MS;
@@ -703,7 +732,7 @@ void Robot_Task(void)
             &selectedSideSeen,
             &branchAcquired,
             &estimatorSampleValid)
-      : LineError_Calculate(lineValues, &errorMeters);
+      : LineError_CalculateSums(lineSums, &errorMeters);
 
   if (!lineValid)
   {
@@ -722,7 +751,7 @@ void Robot_Task(void)
             branchAcquired))
     {
       /* Đã bắt nhánh: chuyển về đo line bằng cả năm mắt. */
-      if (!LineError_Calculate(lineValues, &errorMeters))
+      if (!LineError_CalculateSums(lineSums, &errorMeters))
       {
         Robot_HoldDrive(
             "FORK EXIT LINE LOST",
@@ -753,7 +782,9 @@ void Robot_Task(void)
     process.distanceStarted = true;
   }
 
-  float baseSpeed = ROBOT_CRUISE_SPEED_MPS;
+  float baseSpeed = process.phase == RUN_TO_LOAD ?
+                    Robot_StartupSpeedMps(process.startupRampElapsedS) :
+                    ROBOT_CRUISE_SPEED_MPS;
   if (process.phase == FORK)
   {
     baseSpeed = ForkNavigation_SpeedMps();
@@ -805,6 +836,12 @@ void Robot_Task(void)
     return;
   }
   Motor_SetDuty(leftDutyPercent, rightDutyPercent);
+  if (process.phase == RUN_TO_LOAD)
+  {
+    process.startupRampElapsedS = fminf(
+        STARTUP_RAMP_DURATION_S,
+        process.startupRampElapsedS + periodSeconds);
+  }
   robotStatus = ROBOT_STATUS_RUNNING;
   Robot_LogStatus(Robot_PhaseName(process.phase), lineValues, errorMeters,
                   estimatorSampleValid, leftMeasuredRpm, rightMeasuredRpm);

@@ -5,11 +5,11 @@
 
 #define FORK_PATTERN_TICKS 1U
 #define FORK_SPEED_MPS ROBOT_CRUISE_SPEED_MPS
-#define FORK_MAX_YAW_RAD_S 1.5f
+#define FORK_MAX_YAW_RAD_S 2.0f
 
 /* Curvature = 1.5 /m: reference 0.525 rad/s tại cruise speed 0.35 m/s.
    Lệnh yaw tại nhánh rẽ vẫn chịu giới hạn FORK_MAX_YAW_RAD_S. */
-#define FORK_INITIAL_CURVATURE_INV_M 1.8f
+#define FORK_INITIAL_CURVATURE_INV_M 2.0f
 #define FORK_ACQUIRED_TICKS 3U /* Three consecutive 10 ms centre-line samples. */
 
 #define FORK_SIDE_SIGNAL 0.35f

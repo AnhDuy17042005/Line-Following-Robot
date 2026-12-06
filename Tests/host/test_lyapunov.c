@@ -161,8 +161,9 @@ static void initial_curvature(void)
 
 int main(void)
 {
-  /* Tp = 1.35 s và zeta = 0.69: tần số tự nhiên theo Mục 6.2.5. */
-  const float expectedWn = 3.2150809f;
+  /* Dùng Tp và zeta hiện tại để kiểm tra gain theo Mục 6.2.5. */
+  const float expectedWn = LYAP_PI /
+      (LYAP_TP_S * sqrtf(1.0f - LYAP_ZETA * LYAP_ZETA));
   LineLyapunov_Reset();
   for (int i = 0; i < 100; ++i)
     near(LineLyapunov_Update(0, .25f, rpm(.25f), rpm(.25f), .01f), 0, 1e-6f);

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define LINE_SENSOR_COUNT    5U
+#define LINE_OVERSAMPLE      36U
 #define LINE_TIMEOUT_MS      10U
 
 extern ADC_HandleTypeDef hadc1;
@@ -12,7 +13,7 @@ extern UART_HandleTypeDef huart3;
 
 static uint8_t sensor_ready;
 static uint8_t header_printed;
-static uint16_t line_dma_values[LINE_SENSOR_COUNT];
+static uint16_t line_dma_values[LINE_SENSOR_COUNT * LINE_OVERSAMPLE];
 static volatile uint8_t line_scan_ready;
 static uint8_t line_adc_ready;
 
@@ -50,7 +51,7 @@ static uint8_t TestLine_Read(uint16_t values[LINE_SENSOR_COUNT])
 
   line_scan_ready = 0U;
   if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)line_dma_values,
-                        LINE_SENSOR_COUNT) != HAL_OK)
+                        LINE_SENSOR_COUNT * LINE_OVERSAMPLE) != HAL_OK)
   {
     Uart_Print("LINE: ADC start failed\r\n");
     return 0U;
@@ -74,7 +75,12 @@ static uint8_t TestLine_Read(uint16_t values[LINE_SENSOR_COUNT])
 
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
-    values[index] = line_dma_values[index];
+    uint32_t sum = 0U;
+    for (uint32_t scan = 0U; scan < LINE_OVERSAMPLE; ++scan)
+    {
+      sum += line_dma_values[scan * LINE_SENSOR_COUNT + index];
+    }
+    values[index] = (uint16_t)(sum / LINE_OVERSAMPLE);
   }
   return 1U;
 }
