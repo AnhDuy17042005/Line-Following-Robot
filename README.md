@@ -32,7 +32,7 @@
    Nếu thiếu dữ liệu calibration hợp lệ, xe đo hai bề mặt khoảng 10 giây mỗi mặt, lưu
    Flash rồi đứng chờ tắt/bật nguồn. RESET chân buộc calibration lại.
 2. **Chờ line đầu tiên (`RUN_TO_LOAD`):** mỗi tick 10 ms đọc encoder và lấy
-   36 lượt quét của 5 kênh ADC. Giá trị trung bình dùng cho calib/UART; tín hiệu
+   36 lượt quét của 5 kênh ADC. Giá trị trung bình dùng cho calib; tín hiệu
    bám line được chuẩn hóa trực tiếp từ tổng 36 mẫu theo thang 0–1000 bằng dữ liệu
    trắng/đen đã lưu.
    Line hợp lệ khi ít nhất một mắt đạt tín hiệu chuẩn hóa 350/1000, hoặc khi
@@ -163,8 +163,22 @@ yên khi LED nháy nhanh. Mỗi bề mặt cần 200 mẫu ổn định, cách n
 (khoảng 10 giây); mỗi mẫu là **trung bình 36 lượt quét 5 kênh ADC**. Dao động
 từng mắt trong cửa sổ không được vượt 150 ADC và từng mẫu đen phải cao hơn mốc trắng của
 cùng mắt ít nhất 25 ADC. Mẫu lỗi làm đếm lại; mỗi pha có hạn 30 giây.
-Motor giữ dừng suốt quá trình. UART in `CAL ... STABLE=.../200` mỗi giây;
-thành công sẽ có `CAL DONE OK=5/5 WHITE=... BLACK=...` và `LINE CAL SAVED`.
+Motor giữ dừng suốt quá trình. UART in một hàng `|||` mỗi giây và ngay khi
+mẫu làm đặt lại bộ đếm ổn định, với 5 giá trị ADC của cùng lượt quét:
+
+```text
+           |||          TCRT5000        |||             CALIBRATION
+        ms |||   T1   T2   T3   T4   T5 ||| PHASE STABLE/200 RESULT
+      1000 ||| 1200 1210 1190 1205 1215 ||| CAL BLACK STABLE=16/200 PROGRESS; SPREAD<=150 ADC; WAIT<=30000 MS
+      1050 ||| 1200 1410 1190 1205 1215 ||| CAL BLACK STABLE=16/200 RESET SPREAD T2 MIN=1210 MAX=1410 RANGE=200>150
+```
+
+`RESET CONTRAST` cho biết mắt đen nào chưa cao hơn mốc trắng 25 ADC;
+`RESET SPREAD` cho biết mắt và khoảng giá trị vượt 150 ADC.
+`RESET ADC RANGE` là giá trị 0 hoặc 4095; `RESET ADC READ FAILED` in
+`---` vì không có mẫu đọc hợp lệ. Hàng `FAILED ... TIMEOUT` giữ mẫu đọc
+gần nhất nếu có trước khi hết 30 giây. Thành công sẽ có
+`CAL DONE OK=5/5 WHITE=... BLACK=...` và `LINE CAL SAVED`.
 Nếu báo `LINE CAL FAILED`, kiểm tra vị trí các mắt rồi bấm RESET để thử lại.
 
 Sau đó **tắt nguồn điều khiển**, đặt đầu dò vào vạch bắt đầu và bật lại
@@ -237,7 +251,7 @@ Giới hạn yaw trong nhánh và lúc
 chờ đủ mẫu ngay sau bàn giao là `1.2 rad/s`, nên bán kính rẽ theo lệnh không
 nhỏ hơn khoảng `0.292 m` tại `0.35 m/s`; luật Lyapunov khi bám line bình
 thường giữ nguyên.
-`RAW` trên UART vẫn là ước lượng đo, nên bằng 0 trong lúc dùng độ cong khởi tạo.
+`RAW` trong bộ ước lượng vẫn là giá trị đo, nên bằng 0 trong lúc dùng độ cong khởi tạo.
 `ForkNavigation_Calculate()` trả thêm `estimatorSampleValid` để phân biệt
 sai số đo từ cặp mắt đã chọn với giá trị 0 tổng hợp khi chỉ T3 thấy line.
 Trong handoff T3, robot giữ yaw bằng 0 và reset lịch sử mỗi chu kỳ; mẫu thật
@@ -247,50 +261,31 @@ Sau khi sang `RUN_TO_END`, độ cong khởi tạo theo màu vẫn được dùn
 cửa sổ mới đủ mẫu, rồi trả về ước lượng bình thường. Không có bộ điều khiển
 PD dự phòng.
 
-UART hiển thị bảng mỗi **100 ms**, theo cách chia cột của `Tests/test_sensor.c`:
+UART3 hiển thị một hàng dễ đọc mỗi **100 ms** khi xe chạy, chờ line hoặc
+đang dừng tải hàng. `miniterm` hiển thị trực tiếp các hàng này:
 
 ```text
            |||          TCRT5000        |||                    ROBOT                   |||   ENCODER    |||             TCS34725
-------------------------------------------------------------------------------------------------------------------------------------------------
         ms |||   T1   T2   T3   T4   T5 ||| STATE        e2(mm)  e3(rad) omega_R(rad/s) |||  RPM_L  RPM_R |||     R     G     B Clear Color  OK
      27958 ||| 1000 2000 3000 4000 4095 ||| RUN_TO_END   -14.9   +0.125         -0.500 |||     60     75 |||    94   166   187   446 BLUE 10/10
 ```
 
-- `ms`: thời gian STM32 từ lúc khởi động, dùng khi ghi dữ liệu.
-- `T1..T5`: ADC của 5 mắt sau khi lấy trung bình 36 lượt quét, có trong mỗi hàng;
-  T1 bên phải, T5 bên trái.
-- `STATE`: tên pha `RUN_TO_LOAD`, `STOP_LOAD`, `READ_COLOR`, `RUN_TO_FORK`,
-  `FORK`, `RUN_TO_END`; `WAIT_LINE` khi chưa bắt được line đầu tiên,
-  `WHITE_PAUSE` khi đã dừng tạm do 5 mắt trắng.
-- `e2(mm)`: sai số đã lọc EMA đang dùng để điều khiển, hiển thị theo mm,
-  dương về trái, âm về phải. Ví dụ `-14.9` là −14.9 mm. Trong `FORK`, đây
-  là sai số do module chọn nhánh cung cấp. Mẫu không hợp lệ hiển thị `---`.
-- `e3(rad)`: góc sai số ước lượng, đơn vị radian, hiển thị 3 chữ số thập phân.
-- `omega_R(rad/s)`: tốc độ góc tham chiếu đã lọc và giới hạn, đúng giá trị
-  bộ điều khiển sử dụng, hiển thị 3 chữ số thập phân. Đây không phải lệnh
-  quay cuối cùng của robot. Hai cột lấy từ cùng chu kỳ với `e2`; giữ giá trị
-  khởi tạo 0 khi estimator chưa đủ mẫu, và hiển thị `---` khi `e2` không hợp lệ.
-- `RPM_L/RPM_R`: tốc độ **đo từ encoder** của bánh trái/phải, cùng chu kỳ
-  với `e2`, đơn vị vòng/phút. Giá trị 0 là phép đo đứng yên hợp lệ; `---`
-  nghĩa là chưa có phép đo hoặc phép đo không hợp lệ. Đây là RPM đo, không
-  phải RPM đặt của controller.
-- `R/G/B/Clear`: mẫu màu đọc được gần nhất. Chưa có mẫu hoặc đọc lỗi thì
-  hiển thị `---`. Chỉ đọc I2C trong `READ_COLOR`; sau khi xác nhận hàng,
-  các cột này giữ mẫu đã lưu để tránh I2C làm gián đoạn bám line.
-- `Color`: màu ứng viên khi đang đọc, màu hàng đã xác nhận khi chạy tiếp.
-  `OK`: số mẫu xác nhận liên tiếp, tối đa `10/10`.
+`T1..T5` là ADC trung bình của 36 lượt quét; `e2` là sai số tính theo mm,
+dương về trái và âm về phải. `RPM_L/RPM_R` là tốc độ **đo** từ encoder.
+`e3` và `omega_R` là các ước lượng của bộ điều khiển, không phải lệnh PWM.
+Mẫu màu chỉ được đọc trong `READ_COLOR`; sau đó bảng giữ mẫu đã lưu.
+Giá trị chưa có hoặc không hợp lệ hiển thị `---`.
 
-Trong `STOP_LOAD` và `READ_COLOR`, firmware vẫn quét line để hiển thị
-T1..T5, nhưng giữ `e2=---` vì chưa chạy bộ điều khiển bám line. ADC lỗi
-hiển thị các mắt bằng `---`; cảnh báo dạng `WARN <lý do>; RETRY` được giới
-hạn mỗi giây. Các mốc chuyển pha, dừng trắng và xác nhận màu vẫn được in.
-Bảng bỏ các trường PWM, STBY, yaw, e3, omega_R và quãng đường. RPM vẫn
-được đo và gửi trong `STOP_LOAD`, `READ_COLOR`, dừng trắng và khi mẫu line
-không hợp lệ; thiếu `e2` không làm mất số đo RPM. Một hàng dài tối đa
-121 byte. Log runtime và thông báo trạng thái dùng chung FIFO 512 byte,
-truyền tối đa 32 byte mỗi lần gọi `Robot_Task` (~2.8 ms tại 115200 baud),
-rồi kiểm tra tick điều khiển. Khi FIFO đầy thì bỏ cả thông báo để không
-làm hỏng cấu trúc hàng; không thêm delay hoặc đổi thuật toán điều khiển.
+Trong `STOP_LOAD` và `READ_COLOR`, firmware vẫn đo `e2` từ cảm biến line
+và RPM từ encoder, nên đồ thị tiếp tục có số đo nếu còn thấy vạch. Phép đo
+khi dừng không ra lệnh cho motor; bộ lọc điều khiển được reset trước khi
+chạy tiếp. Các mốc `STATE`, `FORK`, `WARN`, xác nhận màu và dừng trắng
+được in thành dòng chữ riêng. Log runtime dùng FIFO 512 byte, gửi tối đa
+32 byte mỗi lần gọi `Robot_Task` để không chặn lâu vòng điều khiển.
+
+Khi **đang hiệu chuẩn**, UART in bảng `CAL WHITE/BLACK` riêng ở mục trên.
+Nếu đã thấy bảng `RUN_TO_LOAD`/`STOP_LOAD`, firmware đang chạy với dữ liệu
+calibration đã lưu, không còn ở pha hiệu chuẩn.
 
 ### Ghi CSV và vẽ đồ thị
 
@@ -317,17 +312,13 @@ cảm biến được tách thành các cột:
 time_s,mcu_ms,record_type,state,T1,T2,T3,T4,T5,e2_mm,e3_rad,omega_r_rad_s,left_rpm,right_rpm,color_r,color_g,color_b,color_clear,color,color_confirm,uart_line
 ```
 
-`record_type=sample` là hàng dữ liệu cảm biến; `text` là header, thông báo
-chuyển pha/rẽ nhánh, cảnh báo hoặc dòng chưa parse được. Cột `uart_line`
-giữ nguyên nội dung dòng UART, gồm cả khoảng trắng và các dấu `|||`.
-`color_confirm` giữ số lần xác nhận như `10/10`. Giá trị thiếu `---` được
-để trống ở cột số; giá trị đo bằng 0 vẫn được ghi là 0. Dòng thông báo không
-có thời gian MCU thì để trống cột thời gian. Dòng trùng và dòng đánh dấu
-reset/kết thúc phiên vẫn được lưu trong `data.csv`.
+`record_type=sample` là hàng bảng cảm biến; `text` là thông báo chuyển pha,
+rẽ nhánh, cảnh báo hoặc dòng chưa parse được. Cột `uart_line` giữ nguyên
+nội dung UART. Khi không thấy line, `e2_mm` để trống. Dòng trùng và dòng
+đánh dấu reset/kết thúc phiên vẫn được lưu trong `data.csv`.
 
-Công cụ cũng đọc bảng `|||` mới, lưu `e2`, `e3_rad` và
-`omega_r_rad_s` vào `e2_N.csv` và
-RPM trái/phải vào `wheel_speeds_N.csv` với cùng thời gian từ MCU. Khi nhấn
+Công cụ đọc bảng `|||`, lưu `e2`, `e3`, `omega_R` vào `e2_N.csv`
+và RPM trái/phải vào `wheel_speeds_N.csv` với cùng thời gian từ MCU. Khi nhấn
 Ctrl+C hoặc hết `--duration`, chương trình tự xuất `e2_N.png` và
 `wheel_speeds_N.png`; đồ thị vận tốc có hai đường trái/phải trên cùng hệ
 trục. Có thể ghi tự động 60 giây bằng:
@@ -336,7 +327,7 @@ trục. Có thể ghi tự động 60 giây bằng:
 python3 Tools/record_run.py --port /dev/ttyUSB0 --duration 60
 ```
 
-Các frame `C,...` và bảng bốn nhóm cột cũ vẫn đọc được. Bảng cũ thiếu cột
+Các frame `PLOT,...`, `C,...` và bảng `|||` cũ vẫn đọc được. Bảng cũ thiếu cột
 RPM sẽ để trống các ô vận tốc; chương trình cảnh báo nếu cả phiên không
 có số đo RPM. Chờ lấy hàng, đọc màu và dừng trắng vẫn nằm trong cùng
 phiên ghi. Dữ liệu thiếu của các lần chạy cũ không thể khôi phục bằng
@@ -364,9 +355,9 @@ Lần tiếp theo là `Runs/run_2/` với hậu tố `_2`, rồi `_3`, ...
 đầu tiên. Mẫu e2 không hợp lệ để trống và không được vẽ thành sai số 0.
 Các khoảng thiếu dữ liệu dài hơn 250 ms được ngắt trên đồ thị.
 
-UART gửi một hàng cảm biến mỗi 100 ms, tương ứng khoảng 10 mẫu/giây.
-PI vẫn chạy mỗi 10 ms. Nếu không nhận được hàng bảng mới hoặc frame
-`C,...` cũ, chương trình báo lỗi và không tạo ảnh. Có thể đổi nơi lưu bằng
+UART gửi một hàng bảng mỗi 100 ms, tương ứng khoảng 10 mẫu/giây.
+PI vẫn chạy mỗi 10 ms. Nếu không nhận được frame hợp lệ, chương trình
+báo lỗi và không tạo ảnh. Có thể đổi nơi lưu bằng
 `--output /path/to/output` và baud bằng `--baud 115200`.
 
 Kiểm tra phần mềm trên máy tính (không cần kết nối robot):
@@ -436,11 +427,11 @@ lỗi ADC hoặc trễ tick đều xóa chuỗi xác nhận. Ba mẫu cách nhau
 0.35 m/s, từ mẫu đen đầu tiên tới mẫu thứ ba xe đi khoảng 7 mm. Xe không
 giảm tốc trước vạch ngang. Sau khi dừng, robot chờ hai bánh ổn định rồi đọc màu.
 
-Khi nhận vạch tải hàng, UART in ngay một hàng `STOP_LOAD` với đúng 5 ADC
-gây dừng, không chờ đến lịch in tiếp theo. Khi nạp calibration từ Flash,
+Khi nhận vạch tải hàng, UART in `STATE STOP_LOAD` và một hàng bảng
+đo độ lệch của vạch, không chờ đến lịch in tiếp theo. Khi nạp calibration từ Flash,
 UART vẫn in `CAL LOADED ... WHITE=... BLACK=...`. Nếu line thường rộng
-26 mm vẫn bị nhận thành vạch tải hàng, đối chiếu hàng `STOP_LOAD` và
-`CAL LOADED` để kiểm tra hiệu chuẩn/tín hiệu của các mắt bên. Xác nhận
+26 mm vẫn bị nhận thành vạch tải hàng, đối chiếu mốc `STATE STOP_LOAD` và
+`CAL LOADED` rồi dùng firmware `test-sensor` để kiểm tra tín hiệu từng mắt. Xác nhận
 3 mẫu chỉ lọc xung thoáng qua, không khắc phục sai lệch liên tục.
 
 Trong mọi pha đang chạy, khi cả 5 tín hiệu cảm biến đều ở mức trắng chuẩn
@@ -467,11 +458,11 @@ Thay `test-sensor` hoặc `robot` trong cả ba lệnh để nạp
 firmware tương ứng. Mỗi lần STM32 chỉ chạy một firmware; nạp lại bản `robot`
 để quay về chương trình robot.
 
-Nếu UART in `NO LINE` và cả năm ADC gần các giá trị `WHITE` trong dòng
-`CAL DONE`, đầu dò đang nhìn nền trắng. Giữ xe đứng yên, đặt T3 lên vạch đen
+Nếu UART báo `NO LINE`, dùng firmware `test-sensor` kiểm tra ADC từng mắt so với
+giá trị `WHITE`/`BLACK` trong dòng `CAL DONE`. Giữ xe đứng yên, đặt T3 lên vạch đen
 và kiểm tra T3 tăng gần giá trị `BLACK` của nó, còn các mắt ở nền trắng đọc
 gần `WHITE`. Nếu số đọc chập chờn khi xe đứng yên, kiểm tra độ cao đầu dò,
 nguồn và GND chung của module TCRT5000, cùng các dây analog vào PA0–PA4.
-Nếu UART in `0 0 0 0 0 ... NO LINE`, đo điện áp tại các chân PA0–PA4 khi
+Nếu firmware `test-sensor` in năm giá trị ADC bằng 0, đo điện áp tại các chân PA0–PA4 khi
 đưa cảm biến từ nền trắng sang vạch đen. Nếu điện áp thay đổi nhưng ADC vẫn
 bằng 0, nạp `test-sensor` và kiểm tra lại số ADC in qua UART.

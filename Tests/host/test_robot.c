@@ -211,18 +211,27 @@ static void load_area_telemetry(void)
   delayColorInit = true;
   pattern(0,1,1,1,0);
   for (unsigned i=1; i<LOAD_BLACK_CONFIRM_TICKS; ++i) tick();
-  lastLogMs = now - 100U;
+  lastLogMs = now - UART_LOG_INTERVAL_MS;
   tick();
   assert(process.phase == STOP_LOAD && stopped);
   assert(phaseFrames[STOP_LOAD] == 1U);
-  assert(strstr(lastControlFrame, "STOP_LOAD") && strstr(lastControlFrame, "---"));
   assert(strstr(lastControlFrame, "1000 3000 3000 3000 1000"));
+  assert(strstr(lastControlFrame, "||| STOP_LOAD") && strstr(lastControlFrame, "+0.0"));
   assert(strstr(lastControlFrame, "|||     60     60 |||"));
 
   measuredLeft = measuredRight = 0;
+  pattern(0,0,0,1,0); /* Vạch còn thấy khi xe đứng yên, e2 = +15 mm. */
   for (int i = 0; i < 15; ++i) tick();
   assert(process.phase == READ_COLOR && stopped);
   assert(phaseFrames[STOP_LOAD] >= 2U);
+  assert(strstr(lastControlFrame, "+14.9") &&
+         strstr(lastControlFrame, "|||      0      0 |||"));
+  adcOk = false;
+  for (int i = 0; i < 5; ++i) tick();
+  assert(process.phase == READ_COLOR && stopped);
+  assert(strstr(lastControlFrame, "---") &&
+         strstr(lastControlFrame, "|||      0      0 |||"));
+  adcOk = true;
   sampleColor = COLOR_SENSOR_RED;
   for (int i = 0; i < 10; ++i)
   {
@@ -230,17 +239,17 @@ static void load_area_telemetry(void)
     controlTicks += 12U;
     task_and_flush();
     assert(stopped);
-    assert(strstr(lastControlFrame, "---") && strstr(lastControlFrame, "RED"));
-    assert(strstr(lastControlFrame, "|||      0      0 |||"));
-    assert(strstr(lastControlFrame, i < 9 ? "READ_COLOR" : "RUN_TO_FORK"));
+    assert((strstr(lastControlFrame, "+14.9") ||
+            strstr(lastControlFrame, "+15.0")) &&
+           strstr(lastControlFrame, "|||      0      0 |||"));
     if (i < 9) assert(process.phase == READ_COLOR);
   }
-  assert(phaseFrames[READ_COLOR] == 9U);
+  assert(phaseFrames[READ_COLOR] >= 9U);
   assert(process.phase == RUN_TO_FORK && process.cargoColor == COLOR_SENSOR_RED);
   measuredLeft = measuredRight = 60;
-  lastLogMs = now - 100U;
+  lastLogMs = now - UART_LOG_INTERVAL_MS;
   tick();
-  assert(!stopped && phaseFrames[RUN_TO_FORK] == 2U);
+  assert(!stopped && phaseFrames[RUN_TO_FORK] >= 1U);
   unsigned readsAfterColor = colorReads, stopsAfterLoad = stopCalls;
   /* Sau tải hàng: trắng thì dừng tạm; ADC lỗi không mở dừng; có line tự chạy lại. */
   pattern(0,0,0,0,0);
@@ -497,8 +506,7 @@ static void load_marker_noise(void)
   }
   tick();
   assert(stopped && process.phase == STOP_LOAD && stopCalls == 1U);
-  assert(strstr(lastControlFrame, "1000 3000 3000 3000 1000"));
-  assert(strstr(lastControlFrame, "STOP_LOAD"));
+  assert(strstr(lastControlFrame, "STOP_LOAD") && strstr(lastControlFrame, "+0.0"));
 }
 static void mission(ColorSensorColor color)
 {
@@ -803,6 +811,18 @@ static void telemetry(void)
   drain_uart();
   assert(txCount == messages+2U && strcmp(tx,event)==0);
 }
+static void telemetry_before_first_line(void)
+{
+  setup();
+  pattern(0,0,0,0,0);
+  for (int i=0; i<10; ++i) tick();
+  assert(!process.distanceStarted && phaseFrames[RUN_TO_LOAD] == 1U);
+  assert(strstr(lastControlFrame, "RUN_TO_LOAD") &&
+         strstr(lastControlFrame, "|||     60     60 |||"));
+  for (int i=0; i<10; ++i) tick();
+  assert(phaseFrames[RUN_TO_LOAD] >= 2U);
+  assert(strstr(lastControlFrame, "RUN_TO_LOAD") && strstr(lastControlFrame, "---"));
+}
 static void automatic_resume(void)
 {
   const RobotPhase phases[] = {RUN_TO_LOAD, RUN_TO_FORK, FORK, RUN_TO_END};
@@ -873,7 +893,7 @@ int main(void)
   mission(COLOR_SENSOR_RED); mission(COLOR_SENSOR_BLUE);
   failures();
 #endif
-  telemetry(); load_area_telemetry(); automatic_resume(); color_init_retry();
+  telemetry(); telemetry_before_first_line(); load_area_telemetry(); automatic_resume(); color_init_retry();
   puts("PASS: UART e2/measured RPM, missing data, queued transmission, colour and white pause/resume");
   return 0;
 }

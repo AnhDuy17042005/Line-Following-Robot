@@ -48,6 +48,30 @@ class TelemetryTests(unittest.TestCase):
         self.addCleanup(recorder.close)
         return recorder
 
+    def test_plot_frame_parser_and_recording(self):
+        sample = parse_sample('PLOT,50,719,-45,-149,1')
+        self.assertEqual((sample.mcu_ms, sample.e2_mm, sample.valid),
+                         (50, -14.9, True))
+        self.assertEqual((sample.left_rpm, sample.right_rpm), (71.9, -4.5))
+        for text in ('PLOT,50,719,-45,-149', 'PLOT,50,719,-45,-149,2',
+                     'PLOT,-1,719,-45,-149,1', 'PLOT,50,100000,-45,-149,1',
+                     'PLOT,50,719,-45,nan,1'):
+            self.assertIsNone(parse_sample(text))
+        recorder = self.recorder()
+        recorder.feed('STATE RUN_TO_LOAD')
+        recorder.feed('PLOT,0,719,-45,-149,1')
+        recorder.feed('PLOT,50,0,0,0,0')
+        recorder.close()
+        errors = read_csv(recorder.directory / 'e2_1.csv')
+        wheels = read_csv(recorder.directory / 'wheel_speeds_1.csv')
+        data = read_csv(recorder.directory / 'data.csv')
+        self.assertEqual([r['time_s'] for r in errors], ['0.000', '0.050'])
+        self.assertEqual([r['e2_mm'] for r in errors], ['-14.9', ''])
+        self.assertEqual([r['left_rpm'] for r in wheels], ['71.9', '0.0'])
+        self.assertEqual([r['right_rpm'] for r in wheels], ['-4.5', '0.0'])
+        self.assertEqual(data[0]['record_type'], 'text')
+        self.assertEqual(data[1]['record_type'], 'sample')
+
     def test_parser(self):
         sample = parse_sample(frame(1234, -31))
         self.assertEqual(sample.mcu_ms, 1234)

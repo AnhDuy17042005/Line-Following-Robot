@@ -15,8 +15,8 @@ class Sample:
     mcu_ms: int
     valid: bool
     e2_mm: float
-    left_rpm: int | None
-    right_rpm: int | None
+    left_rpm: float | None
+    right_rpm: float | None
     e3_rad: float | None = None
     omega_r_rad_s: float | None = None
     state: str | None = None
@@ -81,6 +81,19 @@ def parse_table_sample(line):
 
 def parse_sample(line):
     """Ignore diagnostic text, headers, and incomplete/corrupt UART frames."""
+    if line.startswith('PLOT,'):
+        fields = line.strip().split(',')
+        if len(fields) != 6:
+            return None
+        try:
+            ms, left, right, offset, valid = map(int, fields[1:])
+        except ValueError:
+            return None
+        if (not 0 <= ms < 2**32 or valid not in (0, 1) or
+                any(abs(value) > 99999 for value in (left, right, offset))):
+            return None
+        return Sample(ms, bool(valid), offset / 10 if valid else 0.0,
+                      left / 10, right / 10)
     if '|||' in line:
         return parse_table_sample(line)
     fields = line.strip().split(',')
@@ -252,7 +265,7 @@ def main():
     if recorder is None:
         return 1
     if not recorder.samples:
-        print('No UART table or legacy C,... samples received; no plots generated.', file=sys.stderr)
+        print('No UART telemetry samples received; no plots generated.', file=sys.stderr)
         return 1
     if not recorder.rpm_samples:
         print('No wheel RPM received; wheel CSV columns are empty. '

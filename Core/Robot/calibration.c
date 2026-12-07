@@ -59,6 +59,8 @@ static uint16_t stableMax[LINE_SENSOR_COUNT];
 static uint16_t stableCount;
 static uint16_t calLow[LINE_SENSOR_COUNT];
 static uint16_t calHigh[LINE_SENSOR_COUNT];
+static uint16_t lastSample[LINE_SENSOR_COUNT];
+static bool lastSampleRead;
 static CalibrationStatus status;
 
 extern UART_HandleTypeDef huart3;
@@ -191,8 +193,8 @@ static bool Calibration_Save(void)
   }
   (void)HAL_FLASH_Lock();
   return saved && Calibration_RecordValid(
-                    (const CalibrationRecord *)targetAddress) &&
-         ((const CalibrationRecord *)targetAddress)->firmwareCrc == firmwareCrc;
+                    (const CalibrationRecord *)(uintptr_t)targetAddress) &&
+         ((const CalibrationRecord *)(uintptr_t)targetAddress)->firmwareCrc == firmwareCrc;
 }
 
 static void Calibration_Print(const char *message)
@@ -204,6 +206,37 @@ static void Calibration_Print(const char *message)
 static const char *Calibration_SurfaceName(void)
 {
   return surface == CAL_SURFACE_WHITE ? "WHITE" : "BLACK";
+}
+
+/* Chỉ dùng trong chế độ calib: mỗi hàng có cùng một mẫu của cả 5 mắt.
+   Khi ADC đọc lỗi, in --- thay vì các giá trị chưa được khởi tạo. */
+static void Calibration_PrintRow(const uint16_t values[LINE_SENSOR_COUNT],
+                                 const char *result)
+{
+  char sensors[32];
+  if (values != NULL)
+  {
+    (void)snprintf(sensors, sizeof(sensors), "%4u %4u %4u %4u %4u",
+                   (unsigned)values[0], (unsigned)values[1],
+                   (unsigned)values[2], (unsigned)values[3],
+                   (unsigned)values[4]);
+  }
+  else
+  {
+    (void)snprintf(sensors, sizeof(sensors), " ---  ---  ---  ---  ---");
+  }
+
+  char message[160];
+  int length = snprintf(message, sizeof(message),
+                        "%10lu ||| %s ||| CAL %s STABLE=%u/%u %s\r\n",
+                        (unsigned long)HAL_GetTick(), sensors,
+                        Calibration_SurfaceName(), (unsigned)stableCount,
+                        (unsigned)CAL_STABLE_SAMPLES, result);
+  if (length > 0 && length < (int)sizeof(message))
+  {
+    (void)HAL_UART_Transmit(&huart3, (uint8_t *)message,
+                            (uint16_t)length, 20U);
+  }
 }
 
 static void Calibration_ResetWindow(void)
@@ -221,6 +254,7 @@ static void Calibration_BeginSurface(CalibrationSurface nextSurface)
 {
   surface = nextSurface;
   Calibration_ResetWindow();
+  lastSampleRead = false;
   startMs = HAL_GetTick();
   nextSampleMs = startMs + (surface == CAL_SURFACE_WHITE ?
                             CAL_INITIAL_SETTLE_MS : 0U);
@@ -232,26 +266,9 @@ static void Calibration_BeginSurface(CalibrationSurface nextSurface)
       "CAL BLACK: COVER ALL 5 WITH WIDE BLACK PATCH; HOLD STILL; LED FAST\r\n");
 }
 
-/* Một lần quét 5 mắt cho mỗi mẫu 50 ms. Lỗi đọc hoặc ADC chạm biên
- * làm lại toàn bộ cửa sổ ổn định của bề mặt hiện tại. */
-static bool Calibration_ReadSample(uint16_t values[LINE_SENSOR_COUNT])
-{
-  if (!LineSensor_Read(values))
-  {
-    return false;
-  }
-  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
-  {
-    if (values[index] == 0U || values[index] >= 4095U)
-    {
-      return false;
-    }
-  }
-  return true;
-}
-
 static CalibrationStatus Calibration_Fail(const char *reason)
 {
+  Calibration_PrintRow(lastSampleRead ? lastSample : NULL, reason);
   status = CALIBRATION_FAILED;
   Calibration_ResetWindow();
   HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
@@ -302,6 +319,9 @@ bool Calibration_Init(void)
     calLow[index] = 0U;
     calHigh[index] = 0U;
   }
+  Calibration_Print("           |||          TCRT5000        |||             CALIBRATION\r\n");
+  Calibration_Print("--------------------------------------------------------------------------\r\n");
+  Calibration_Print("        ms |||   T1   T2   T3   T4   T5 ||| PHASE STABLE/200 RESULT\r\n");
   Calibration_BeginSurface(CAL_SURFACE_WHITE);
   return false;
 }
@@ -329,13 +349,12 @@ CalibrationStatus Calibration_Task(void)
   if (nowMs - lastProgressMs >= CAL_PROGRESS_INTERVAL_MS)
   {
     lastProgressMs = nowMs;
-    char message[80];
-    (void)snprintf(message, sizeof(message),
-                   "CAL %s STABLE=%u/%u; SPREAD <= %u ADC; WAIT <= %lu MS\r\n",
-                   Calibration_SurfaceName(), (unsigned)stableCount,
-                   (unsigned)CAL_STABLE_SAMPLES, (unsigned)CAL_STABLE_RANGE,
+    char detail[80];
+    (void)snprintf(detail, sizeof(detail),
+                   "PROGRESS; SPREAD<=%u ADC; WAIT<=%lu MS",
+                   (unsigned)CAL_STABLE_RANGE,
                    (unsigned long)CAL_SURFACE_TIMEOUT_MS);
-    Calibration_Print(message);
+    Calibration_PrintRow(lastSampleRead ? lastSample : NULL, detail);
   }
   if ((int32_t)(nowMs - nextSampleMs) < 0)
   {
@@ -344,10 +363,26 @@ CalibrationStatus Calibration_Task(void)
   nextSampleMs = nowMs + CAL_SAMPLE_INTERVAL_MS;
 
   uint16_t values[LINE_SENSOR_COUNT];
-  if (!Calibration_ReadSample(values))
+  if (!LineSensor_Read(values))
   {
+    lastSampleRead = false;
+    Calibration_PrintRow(NULL, "RESET ADC READ FAILED");
     Calibration_ResetWindow();
     return status;
+  }
+  memcpy(lastSample, values, sizeof(lastSample));
+  lastSampleRead = true;
+  for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
+  {
+    if (values[index] == 0U || values[index] >= 4095U)
+    {
+      char detail[48];
+      (void)snprintf(detail, sizeof(detail), "RESET ADC RANGE T%u=%u",
+                     (unsigned)(index + 1U), (unsigned)values[index]);
+      Calibration_PrintRow(values, detail);
+      Calibration_ResetWindow();
+      return status;
+    }
   }
   for (uint32_t index = 0U; index < LINE_SENSOR_COUNT; ++index)
   {
@@ -356,6 +391,13 @@ CalibrationStatus Calibration_Task(void)
     if (surface == CAL_SURFACE_BLACK &&
         (int32_t)values[index] - (int32_t)calLow[index] < (int32_t)CAL_MIN_SPAN)
     {
+      char detail[64];
+      (void)snprintf(detail, sizeof(detail),
+                     "RESET CONTRAST T%u DELTA=%ld<%u ADC",
+                     (unsigned)(index + 1U),
+                     (long)((int32_t)values[index] - (int32_t)calLow[index]),
+                     (unsigned)CAL_MIN_SPAN);
+      Calibration_PrintRow(values, detail);
       Calibration_ResetWindow();
       return status;
     }
@@ -363,6 +405,12 @@ CalibrationStatus Calibration_Task(void)
     uint16_t high = values[index] > stableMax[index] ? values[index] : stableMax[index];
     if ((uint16_t)(high - low) > CAL_STABLE_RANGE)
     {
+      char detail[64];
+      (void)snprintf(detail, sizeof(detail),
+                     "RESET SPREAD T%u MIN=%u MAX=%u RANGE=%u>%u",
+                     (unsigned)(index + 1U), (unsigned)low, (unsigned)high,
+                     (unsigned)(high - low), (unsigned)CAL_STABLE_RANGE);
+      Calibration_PrintRow(values, detail);
       Calibration_ResetWindow();
       return status;
     }

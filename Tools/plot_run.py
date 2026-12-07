@@ -42,8 +42,7 @@ def render_run(directory, index):
             import matplotlib.pyplot as plt
 
             fig, ax = plt.subplots(figsize=(8, 4), constrained_layout=True)
-            ax.plot(*series(errors, 'e2_mm'), color='#245a9c', linewidth=1.1,
-                    marker='.', markersize=2)
+            ax.plot(*series(errors, 'e2_mm'), color='#245a9c', linewidth=1.1)
             ax.axhline(0, color='black', linewidth=.6)
             ax.set(title=f'Sai số bám line e2 – lần chạy {index}',
                    xlabel='Thời gian (s)', ylabel='Sai số e2 (mm)')
@@ -53,9 +52,9 @@ def render_run(directory, index):
 
             fig, ax = plt.subplots(figsize=(8, 4), constrained_layout=True)
             ax.plot(*series(wheels, 'left_rpm'), label='Bánh trái', color='#245a9c',
-                    linewidth=1.1, marker='.', markersize=2)
+                    linewidth=1.1)
             ax.plot(*series(wheels, 'right_rpm'), label='Bánh phải', color='#bd5729',
-                    linewidth=1.1, marker='.', markersize=2)
+                    linewidth=1.1)
             ax.set(title=f'Vận tốc hai bánh xe – lần chạy {index}',
                    xlabel='Thời gian (s)', ylabel='Vận tốc (rpm)')
             ax.grid(alpha=.25)

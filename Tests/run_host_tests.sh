@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 test_build_dir=$(mktemp -d /tmp/linerobot-tests.XXXXXX)
 trap 'rm -rf "$test_build_dir"' EXIT HUP INT TERM
-test_names="color_sensor line_adc lyapunov robot"
+test_names="color_sensor line_adc calibration_log lyapunov robot"
 test_options=""
 if [ "${1:-}" = "--uart" ]; then
   test_names="robot"

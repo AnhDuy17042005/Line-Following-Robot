@@ -10,7 +10,7 @@
 
 #define MOTOR_MAX_RPM 333.0f
 #define PI_F 3.14159265f
-#define STARTUP_SPEED_MPS 0.2f
+#define STARTUP_SPEED_MPS 0.10f
 #define STARTUP_RAMP_DURATION_S 1.0f
 
 #define LOAD_BLACK_SIGNAL_MIN 0.50f
@@ -95,8 +95,7 @@ static void Robot_Print(const char *message)
     (void)HAL_UART_Transmit(&huart3, (uint8_t *)message, (uint16_t)length, 20U);
     return;
   }
-  /* Xếp cả thông báo hoặc bỏ cả thông báo; không cắt một hàng khi đầy FIFO.
-     Mọi log runtime đi qua cùng FIFO để không xen chữ vào giữa hàng bảng. */
+  /* Xếp cả thông báo hoặc bỏ cả thông báo; không cắt một frame khi đầy FIFO. */
   if (length > UART_QUEUE_SIZE - uartCount)
   {
     return;
@@ -269,6 +268,24 @@ static void Robot_LogStatus(const char *state,
   {
     Robot_Print(message);
   }
+}
+
+/* Ở điểm tải, vẫn lấy vị trí line từ cùng đợt quét ADC 36 mẫu như khi chạy.
+   Đây chỉ là phép đo để ghi UART; motor và bộ điều khiển không được cập nhật. */
+static void Robot_LogStoppedLine(const char *state,
+                                 uint16_t values[LINE_SENSOR_COUNT],
+                                 uint32_t sums[LINE_SENSOR_COUNT],
+                                 float leftRpm, float rightRpm)
+{
+  bool lineRead = LineSensor_ReadWithSums(values, sums);
+  float errorMeters = 0.0f;
+  bool lineValid = lineRead && LineError_CalculateSums(sums, &errorMeters);
+  if (!lineRead)
+  {
+    LineError_ResetFilter();
+  }
+  Robot_LogStatus(state, lineRead ? values : NULL, errorMeters, lineValid,
+                  leftRpm, rightRpm);
 }
 
 /* Không có mẫu hợp lệ thì giữ PWM đang xuất, tiếp tục thử ở chu kỳ sau.
@@ -602,17 +619,20 @@ void Robot_Task(void)
   if (process.phase == READ_COLOR)
   {
     Robot_ReadColorTask();
-    bool lineRead = LineSensor_Read(lineValues);
-    Robot_LogStatus(Robot_PhaseName(process.phase), lineRead ? lineValues : NULL,
-                    0.0f, false, leftMeasuredRpm, rightMeasuredRpm);
+    Robot_LogStoppedLine(Robot_PhaseName(process.phase), lineValues, lineSums,
+                         leftMeasuredRpm, rightMeasuredRpm);
+    if (process.phase != READ_COLOR)
+    {
+      /* Color đã chốt: không mang EMA đo khi dừng vào chu kỳ điều khiển sau. */
+      LineError_ResetFilter();
+    }
     return;
   }
 
   if (process.phase == STOP_LOAD)
   {
-    bool lineRead = LineSensor_Read(lineValues);
-    Robot_LogStatus("STOP_LOAD", lineRead ? lineValues : NULL, 0.0f, false,
-                    leftMeasuredRpm, rightMeasuredRpm);
+    Robot_LogStoppedLine("STOP_LOAD", lineValues, lineSums,
+                         leftMeasuredRpm, rightMeasuredRpm);
     Robot_StopLoadTask(leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
@@ -689,7 +709,8 @@ void Robot_Task(void)
     robotStatus = ROBOT_STATUS_STOPPED;
     Robot_EnterPhase(STOP_LOAD);
     lastLogMs = HAL_GetTick() - UART_LOG_INTERVAL_MS;
-    Robot_LogStatus("STOP_LOAD", lineValues, 0.0f, false,
+    bool lineValid = LineError_CalculateSums(lineSums, &errorMeters);
+    Robot_LogStatus("STOP_LOAD", lineValues, errorMeters, lineValid,
                     leftMeasuredRpm, rightMeasuredRpm);
     return;
   }
