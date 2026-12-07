@@ -12,6 +12,11 @@
 #define PI_F 3.14159265f
 #define STARTUP_SPEED_MPS 0.10f
 #define STARTUP_RAMP_DURATION_S 1.0f
+/* Lúc khởi hành, dùng e2 trực tiếp cho tới khi xe bám gần tâm line. */
+#define STARTUP_ACQUIRE_FULL_YAW_M 0.015f
+#define STARTUP_ACQUIRE_CENTER_M 0.005f
+#define STARTUP_ACQUIRE_CENTER_TICKS 2U
+#define STARTUP_ACQUIRE_SETTLED_YAW_RAD_S 0.35f
 
 #define LOAD_BLACK_SIGNAL_MIN 0.50f
 #define LOAD_BLACK_CONFIRM_TICKS 3U
@@ -68,6 +73,9 @@ typedef struct
   bool distanceStarted;
   bool whitePaused;
   float startupRampElapsedS;
+  bool startupAcquisitionChecked;
+  bool startupAcquisitionActive;
+  uint8_t startupCenteredTicks;
 } RobotProcess;
 
 static volatile uint32_t controlTicks;
@@ -348,6 +356,16 @@ static float Robot_StartupSpeedMps(float elapsedSeconds)
   float smooth = progress * progress * (3.0f - 2.0f * progress);
   return STARTUP_SPEED_MPS +
          (ROBOT_CRUISE_SPEED_MPS - STARTUP_SPEED_MPS) * smooth;
+}
+
+/* Bắt line ngay khi khởi hành. Vẫn dùng hết khả năng quay khi ở sát mép
+   dãy mắt, nhưng giảm độ lái bậc hai ở gần tâm để tránh đảo yaw liên tục. */
+static float Robot_StartupAcquireYaw(float errorMeters, float baseSpeed)
+{
+  float magnitude = fminf(1.0f, fabsf(errorMeters) /
+                                 STARTUP_ACQUIRE_FULL_YAW_M);
+  float steering = copysignf(magnitude * magnitude, errorMeters);
+  return 2.0f * baseSpeed / WHEEL_SPACING_M * steering;
 }
 
 static bool Robot_AllSensorsWhite(const uint16_t values[LINE_SENSOR_COUNT])
@@ -666,6 +684,9 @@ void Robot_Task(void)
       if (process.phase == RUN_TO_LOAD)
       {
         process.startupRampElapsedS = 0.0f;
+        process.startupAcquisitionChecked = false;
+        process.startupAcquisitionActive = false;
+        process.startupCenteredTicks = 0U;
       }
       robotStatus = ROBOT_STATUS_STOPPED;
       Robot_Print("WHITE PAUSE 5/5; WAITING FOR LINE\r\n");
@@ -803,6 +824,43 @@ void Robot_Task(void)
     process.distanceStarted = true;
   }
 
+  if (process.phase == RUN_TO_LOAD && !process.startupAcquisitionChecked)
+  {
+    process.startupAcquisitionChecked = true;
+    process.startupAcquisitionActive = true;
+    process.startupCenteredTicks = 0U;
+    LineLyapunov_Reset();
+    Robot_Print("STARTUP LINE ACQUIRE\r\n");
+  }
+
+  if (process.phase == RUN_TO_LOAD && process.startupAcquisitionActive)
+  {
+    const float rpmToMetersPerSecond = PI_F * WHEEL_DIAMETER_M / 60.0f;
+    float measuredYaw = (rightMeasuredRpm - leftMeasuredRpm) *
+                        rpmToMetersPerSecond / WHEEL_SPACING_M;
+    /* e2 có thể vừa đi qua 0 trong khi thân xe vẫn quay mạnh. Chỉ bàn giao
+       khi cả vị trí và yaw đo từ encoder đã gần ổn định. */
+    if (fabsf(errorMeters) <= STARTUP_ACQUIRE_CENTER_M &&
+        fabsf(measuredYaw) <= STARTUP_ACQUIRE_SETTLED_YAW_RAD_S)
+    {
+      if (process.startupCenteredTicks < STARTUP_ACQUIRE_CENTER_TICKS)
+      {
+        ++process.startupCenteredTicks;
+      }
+    }
+    else
+    {
+      process.startupCenteredTicks = 0U;
+    }
+    if (process.startupRampElapsedS >= STARTUP_RAMP_DURATION_S &&
+        process.startupCenteredTicks >= STARTUP_ACQUIRE_CENTER_TICKS)
+    {
+      process.startupAcquisitionActive = false;
+      LineLyapunov_Reset();
+      Robot_Print("STARTUP LINE TRACK\r\n");
+    }
+  }
+
   float baseSpeed = process.phase == RUN_TO_LOAD ?
                     Robot_StartupSpeedMps(process.startupRampElapsedS) :
                     ROBOT_CRUISE_SPEED_MPS;
@@ -826,6 +884,8 @@ void Robot_Task(void)
                       errorMeters, process.cargoColor == COLOR_SENSOR_RED,
                       baseSpeed, leftMeasuredRpm, rightMeasuredRpm,
                       periodSeconds) :
+                  process.phase == RUN_TO_LOAD && process.startupAcquisitionActive ?
+                  Robot_StartupAcquireYaw(errorMeters, baseSpeed) :
                   LineLyapunov_Update(errorMeters, baseSpeed,
                                       leftMeasuredRpm, rightMeasuredRpm,
                                       periodSeconds);

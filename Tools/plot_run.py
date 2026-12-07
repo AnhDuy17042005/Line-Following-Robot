@@ -44,7 +44,7 @@ def render_run(directory, index):
             fig, ax = plt.subplots(figsize=(8, 4), constrained_layout=True)
             ax.plot(*series(errors, 'e2_mm'), color='#245a9c', linewidth=1.1)
             ax.axhline(0, color='black', linewidth=.6)
-            ax.set(title=f'Sai số bám line e2 – lần chạy {index}',
+            ax.set(title=f'Sai số bám line e2',
                    xlabel='Thời gian (s)', ylabel='Sai số e2 (mm)')
             ax.grid(alpha=.25)
             fig.savefig(directory / f'e2_{index}.png', dpi=200)
@@ -55,7 +55,7 @@ def render_run(directory, index):
                     linewidth=1.1)
             ax.plot(*series(wheels, 'right_rpm'), label='Bánh phải', color='#bd5729',
                     linewidth=1.1)
-            ax.set(title=f'Vận tốc hai bánh xe – lần chạy {index}',
+            ax.set(title=f'Vận tốc hai bánh xe',
                    xlabel='Thời gian (s)', ylabel='Vận tốc (rpm)')
             ax.grid(alpha=.25)
             ax.legend()

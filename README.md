@@ -12,7 +12,7 @@
    Ngắt cả nguồn cấp từ USB/ST-Link nếu chúng còn nuôi STM32. Khi UART báo
    `LINE CAL: LOADED FROM FLASH; ROBOT READY`, xe tự chạy khi thấy line;
    không cần gửi lệnh UART hay bấm nút Start.
-4. Khi thấy line hợp lệ đầu tiên, xe tăng tốc êm từ **0.20 lên 0.35 m/s
+4. Khi thấy line hợp lệ đầu tiên, xe tăng tốc êm từ **0.10 lên 0.35 m/s
    trong 1 giây**, rồi giữ 0.35 m/s đến vị trí lấy hàng; không giảm tốc theo
    quãng đường.
    Khi **S2, S3, S4 cùng thấy đen trong 3 mẫu liên tiếp**, xe dừng tại vạch ngang tải hàng
@@ -48,8 +48,13 @@
    đủ `N+1` mẫu góc tiếp tuyến (hiện tại `N=1`, tức 2 mẫu) mới có ước lượng
    `omega_R`. Lyapunov tính yaw,
    phân bổ RPM hai bánh, hai PI tính PWM. Trong giây đầu của `RUN_TO_LOAD`,
-   tốc độ tham chiếu tăng theo hàm smoothstep từ 0.20 lên 0.35 m/s; thời gian
-   chờ line không tính vào giây này. Sau đó tốc độ thường là 0.35 m/s.
+   tốc độ tham chiếu tăng theo hàm smoothstep từ 0.10 lên 0.35 m/s; thời gian
+   chờ line không tính vào giây này. Xe lái trực tiếp theo `e2` trong lúc
+   bắt line, không dùng `e3` mới ước lượng kể cả khi bắt đầu gần tâm line.
+   Độ lái giảm theo bình phương sai số khi gần tâm line. Khi đã hết giây
+   tăng tốc, `|e2|` ≤ 5 mm và |yaw đo từ encoder| ≤ 0.35 rad/s trong 2 mẫu
+   liên tiếp, xe reset bộ ước lượng rồi trở về Lyapunov. Sau đó tốc độ
+   thường là 0.35 m/s.
 4. **Tải hàng (`STOP_LOAD`):** chỉ khi đang `RUN_TO_LOAD`, S2/S3/S4 cùng
    có tín hiệu ≥ 0.50 trong 3 mẫu liên tiếp thì dừng, reset controller. Chờ hai bánh có
    |RPM| < 4.6 trong 10 mẫu và thời gian dừng ít nhất 150 ms rồi đọc màu.
@@ -97,7 +102,7 @@ mang reference cua cũ sang line mới. `RUN_TO_LOAD`, `RUN_TO_FORK` và
 xe lên line của nhánh muốn đi tiếp. Màu hàng đã xác nhận và calibration
 vẫn được giữ. Khi xe chạy bình thường qua nhánh, lựa chọn đỏ/trái,
 xanh/phải và thuật toán bắt nhánh vẫn hoạt động như trước.
-Nếu dừng trắng ở `RUN_TO_LOAD`, lần bắt line lại tăng tốc từ 0.20 m/s.
+Nếu dừng trắng ở `RUN_TO_LOAD`, lần bắt line lại tăng tốc từ 0.10 m/s.
 
 Dừng trắng chỉ làm tạm ngừng chuyển động; không khởi động lại nhiệm vụ
 hoặc đọc lại hàng. Trở lại ngay vạch tải hàng khi chưa lấy hàng vẫn kích

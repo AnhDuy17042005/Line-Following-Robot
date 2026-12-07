@@ -443,6 +443,80 @@ static void startup_ramp(void)
   tick();
   near((speed(setLeft) + speed(setRight)) / 2, STARTUP_SPEED_MPS, 1e-6f);
 }
+static void startup_offset_acquisition(void)
+{
+  near(Robot_StartupAcquireYaw(.008f, .35f),
+       2.0f*.35f/WHEEL_SPACING_M*(8.0f/15.0f)*(8.0f/15.0f), 1e-6f);
+  near(Robot_StartupAcquireYaw(-.023f, .10f),
+       -2.0f*.10f/WHEEL_SPACING_M, 1e-6f);
+  const uint16_t white[LINE_SENSOR_COUNT] = {26,54,47,34,46};
+  const uint16_t black[LINE_SENSOR_COUNT] = {106,103,91,110,115};
+  const uint16_t offsetSamples[][LINE_SENSOR_COUNT] = {
+    {25,38,38,101,126}, {26,42,94,83,37},
+    {28,44,56,96,44}, {25,36,40,41,74}
+  };
+  setup();
+  assert(LineError_SetCalibration(white, black));
+  measuredLeft = measuredRight = 0;
+  for (unsigned sample = 0U;
+       sample < sizeof(offsetSamples)/sizeof(offsetSamples[0]); ++sample)
+  {
+    memcpy(adc, offsetSamples[sample], sizeof(adc));
+    tick();
+    assert(process.startupAcquisitionActive);
+    assert(yaw() > 0.0f); /* e3 giật không được đảo hướng lái. */
+    near(LineLyapunov_GetE3(), 0.0f, 0.0f);
+    if (sample == 0U)
+    {
+      near(setLeft, 0.0f, 1e-5f);
+    }
+  }
+  const uint16_t centered[LINE_SENSOR_COUNT] = {26,54,91,34,46};
+  memcpy(adc, centered, sizeof(adc));
+  measuredLeft = 54.0f;
+  measuredRight = 113.0f; /* e2 vừa về 0 nhưng thân xe còn quay. */
+  for (unsigned tickIndex = 0U; tickIndex < 105U; ++tickIndex) tick();
+  assert(process.startupAcquisitionActive);
+  measuredLeft = measuredRight = 80.0f;
+  for (unsigned tickIndex = 0U;
+       tickIndex < STARTUP_ACQUIRE_CENTER_TICKS; ++tickIndex) tick();
+  assert(!process.startupAcquisitionActive);
+  assert(lyap.initialized);
+  near((speed(setLeft) + speed(setRight)) / 2,
+       ROBOT_CRUISE_SPEED_MPS, 1e-6f);
+
+  setup();
+  assert(LineError_SetCalibration(white, black));
+  measuredLeft = measuredRight = 0;
+  const uint16_t leftOffset[LINE_SENSOR_COUNT] = {106,103,47,34,46};
+  memcpy(adc, leftOffset, sizeof(adc));
+  tick();
+  assert(process.startupAcquisitionActive && yaw() < 0.0f);
+  near(setRight, 0.0f, 1e-5f);
+
+  setup();
+  tick();
+  assert(process.startupAcquisitionActive && !lyap.initialized);
+  for (unsigned tickIndex = 0U; tickIndex < 101U; ++tickIndex) tick();
+  assert(!process.startupAcquisitionActive && lyap.initialized);
+
+  /* Mẫu chạy bắt đầu gần tâm: trước đây vào Lyapunov ngay và e3 đổi dấu mạnh. */
+  const uint16_t centeredStart[][LINE_SENSOR_COUNT] = {
+    {28,40,81,55,35}, {27,56,90,35,38},
+    {22,35,63,84,33}, {24,32,83,84,34}
+  };
+  setup();
+  assert(LineError_SetCalibration(white, black));
+  measuredLeft = measuredRight = 0;
+  for (unsigned sample = 0U;
+       sample < sizeof(centeredStart)/sizeof(centeredStart[0]); ++sample)
+  {
+    memcpy(adc, centeredStart[sample], sizeof(adc));
+    tick();
+    assert(process.startupAcquisitionActive);
+    near(LineLyapunov_GetE3(), 0.0f, 0.0f);
+  }
+}
 static void load_marker(void)
 {
   /* Không giảm tốc hoặc dừng theo các mốc quãng đường cũ. */
@@ -889,7 +963,7 @@ static void color_init_retry(void)
 int main(void)
 {
 #ifndef ROBOT_UART_TEST_ONLY
-  allocation(); fork_inner_capture(); line_soft_weighting(); line_sum_precision(); weak_line_recovery(); startup_ramp(); load_marker(); load_marker_noise(); end_white_confirmation();
+  allocation(); fork_inner_capture(); line_soft_weighting(); line_sum_precision(); weak_line_recovery(); startup_ramp(); startup_offset_acquisition(); load_marker(); load_marker_noise(); end_white_confirmation();
   mission(COLOR_SENSOR_RED); mission(COLOR_SENSOR_BLUE);
   failures();
 #endif
