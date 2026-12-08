@@ -110,12 +110,39 @@ int main(void)
   expect_single_byte_trace();
   assert(ColorSensor_Detect(&output) == COLOR_SENSOR_RED);
 
+  const ColorSensorSample weakRed[] = {
+    {.clear=336, .red=129, .green=113, .blue=99},
+    {.clear=335, .red=128, .green=113, .blue=98},
+    {.clear=284, .red=108, .green=95, .blue=83},
+    {.clear=280, .red=107, .green=93, .blue=82}
+  };
+  for (unsigned index = 0U; index < sizeof(weakRed)/sizeof(weakRed[0]); ++index)
+    assert(ColorSensor_Detect(&weakRed[index]) == COLOR_SENSOR_RED);
+
   const ColorSensorSample blue = {.clear=446, .red=94, .green=166, .blue=187};
   set_sample(blue); reset_reads();
   assert(ColorSensor_Read(&output) == COLOR_SENSOR_OK);
   expect_sample(output, blue);
   expect_single_byte_trace();
   assert(ColorSensor_Detect(&output) == COLOR_SENSOR_BLUE);
+
+  /* Mẫu xanh yếu thực tế: B/G dao động 1–2% nhưng B/R cách xa rõ ràng. */
+  const ColorSensorSample weakBlue[] = {
+    {.clear=305, .red=66, .green=117, .blue=123},
+    {.clear=306, .red=66, .green=118, .blue=123},
+    {.clear=308, .red=67, .green=118, .blue=125},
+    {.clear=279, .red=61, .green=107, .blue=112},
+    {.clear=243, .red=53, .green=93, .blue=98},
+    {.clear=232, .red=50, .green=88, .blue=93}
+  };
+  for (unsigned index = 0U; index < sizeof(weakBlue)/sizeof(weakBlue[0]); ++index)
+    assert(ColorSensor_Detect(&weakBlue[index]) == COLOR_SENSOR_BLUE);
+  const ColorSensorSample background = {.clear=345, .red=90, .green=135, .blue=122};
+  assert(ColorSensor_Detect(&background) == COLOR_SENSOR_NONE);
+  const ColorSensorSample dimBackground = {.clear=272, .red=69, .green=108, .blue=95};
+  assert(ColorSensor_Detect(&dimBackground) == COLOR_SENSOR_NONE);
+  const ColorSensorSample tooDark = {.clear=199, .red=43, .green=77, .blue=82};
+  assert(ColorSensor_Detect(&tooDark) == COLOR_SENSOR_NONE);
 
   /* Preserve genuine high bytes, including equal bytes and full 16-bit values. */
   const ColorSensorSample large = {.clear=40000, .red=0x1234, .green=0xABCD, .blue=0x9797};

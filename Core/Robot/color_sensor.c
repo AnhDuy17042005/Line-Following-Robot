@@ -19,16 +19,19 @@
 #define TCS_AVALID          0x01U
 #define I2C_TIMEOUT_MS      100U
 
-#define CLEAR_MIN          300U
+/* Khối xanh tối thực tế cho Clear khoảng 230–280; dưới 200 vẫn bỏ mẫu tối. */
+#define CLEAR_MIN          200U
 #define CLEAR_MAX        40000U
 
 #define RED_R_MIN           38
 #define RED_R_MINUS_B       8
-#define RED_R_MINUS_G       6
+/* Mẫu đỏ tối vẫn hơn G 4–5% và hơn B ít nhất 9%. */
+#define RED_R_MINUS_G       4
 
 #define BLU_B_MIN           38
 #define BLU_B_MINUS_R       8
-#define BLU_B_MINUS_G       3
+/* Clear gần 300: chênh 5–7 ADC giữa B/G chỉ còn 1–2% sau lượng tử hóa. */
+#define BLU_B_MINUS_G       1
 
 extern I2C_HandleTypeDef hi2c1;
 
