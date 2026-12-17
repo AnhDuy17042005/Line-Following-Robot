@@ -12,18 +12,7 @@ Robot tự hành dùng STM32F103 để bám vạch, dừng tại khu vực lấy
 
 ## Hệ thống điều khiển
 
-```mermaid
-flowchart LR
-    S[5 mắt TCRT5000] --> E[Vị trí line e2]
-    E --> L[Điều khiển Lyapunov]
-    E --> H
-    Q[Encoder hai bánh] --> H[Ước lượng hướng e3]
-    H --> L
-    L --> R[RPM mục tiêu hai bánh]
-    R --> P[PI tốc độ]
-    P --> M[Động cơ]
-    M --> Q
-```
+[![Lưu đồ giải thuật robot dò line và phân phối hàng theo màu sắc](assets/flowchart.png)](assets/flowchart.png)
 
 | Thành phần | Vai trò |
 | --- | --- |
