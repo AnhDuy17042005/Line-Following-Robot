@@ -19,7 +19,7 @@
 #define TCS_AVALID          0x01U
 #define I2C_TIMEOUT_MS      100U
 
-#define CLEAR_MIN          200U                 // Below this level, reject the sample as too dark.
+#define CLEAR_MIN          120U                 // Below this level, reject the sample as too dark.
 #define CLEAR_MAX        40000U                 // Above this level, reject the sample as too bright for the configured threshold.
 
 #define RED_R_MIN           38                  // Rounded R/C must be at least 38%.

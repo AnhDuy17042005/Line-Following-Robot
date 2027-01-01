@@ -67,6 +67,11 @@ static void interrupted_confirmation(void)
           tick(); break;
         case 1: /* One all-white frame must not bridge two T3 sequences. */
           pattern(0,0,0,0,0); tick();
+          if (END_WHITE_CONFIRM_TICKS == 1U)
+          {
+            assert(process.whitePaused && stopped && acquiredTicks == 0U);
+            continue; /* Paused at once; resume is covered by blue_run24_regression. */
+          }
           assert(process.endWhiteTicks == 1U && !process.whitePaused);
           break;
         case 2: /* Opposite branch reappears. */

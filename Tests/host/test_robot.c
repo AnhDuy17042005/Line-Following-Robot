@@ -570,13 +570,16 @@ static void load_marker_noise(void)
     assert(process.loadBlackTicks == 0U);
   }
   /* ADC errors/late ticks break the streak; never join two separated black sequences. */
-  pattern(0,1,1,1,0); tick(); tick();
-  adcOk=false; tick(); adcOk=true;
-  tick(); assert(process.loadBlackTicks == 1U && !stopped);
-  now += 20; controlTicks += 2; task_and_flush();
-  assert(process.loadBlackTicks == 1U && !stopped);
-  pattern(0,0,0,0,0); tick();
-  assert(process.loadBlackTicks == 0U && !stopped);
+  if (LOAD_BLACK_CONFIRM_TICKS > 2U)
+  {
+    pattern(0,1,1,1,0); tick(); tick();
+    adcOk=false; tick(); adcOk=true;
+    tick(); assert(process.loadBlackTicks == 1U && !stopped);
+    now += 20; controlTicks += 2; task_and_flush();
+    assert(process.loadBlackTicks == 1U && !stopped);
+    pattern(0,0,0,0,0); tick();
+    assert(process.loadBlackTicks == 0U && !stopped);
+  }
   pattern(0,1,1,1,0);
   for (unsigned i=1; i<LOAD_BLACK_CONFIRM_TICKS; ++i)
   {
@@ -677,17 +680,17 @@ static void mission(ColorSensorColor color)
   float heldLeft = setLeft, heldRight = setRight;
   unsigned calls = piCalls, drives = motorCalls;
   pattern(0,0,0,0,0);
-  for (int i=0; i<4; ++i)
+  for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i)
   {
     tick(); assert(process.phase == RUN_TO_END && !stopped); cleared();
-    assert(process.endWhiteTicks == (unsigned)i + 1U);
+    assert(process.endWhiteTicks == i);
     assert(piCalls == calls && motorCalls == drives);
     near(setLeft, heldLeft, 0); near(setRight, heldRight, 0);
   }
   pattern(0,0,1,0,0); tick();
   assert(process.phase == RUN_TO_END && process.endWhiteTicks == 0U);
   pattern(0,0,0,0,0);
-  for (int i=0; i<4; ++i)
+  for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i)
   {
     tick(); assert(process.phase == RUN_TO_END && !stopped); cleared();
   }
@@ -709,11 +712,11 @@ static void end_white_confirmation(void)
   {
     setup(); tick(); Robot_EnterPhase(RUN_TO_END); distance = 0;
     pattern(0,0,0,0,0);
-    for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
+    for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
     adc[sensor] = 1401; /* Signal 0.2005, just above the white threshold. */
     tick(); assert(process.endWhiteTicks == 0U && process.phase == RUN_TO_END);
     for (unsigned i=0; i<LINE_SENSOR_COUNT; ++i) adc[i] = 1400; /* Exactly the 0.20 boundary. */
-    for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
+    for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
     tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused);
   }
   /* No line but one sensor is not white: retain PWM, do not finish the mission. */
@@ -763,17 +766,20 @@ static void failures(void)
   invalidPi=false; tick(); assert(!stopped);
   setup(); tick();
   Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
-  for (int i=0; i<4; ++i) { tick(); assert(process.endWhiteTicks == (unsigned)(i+1)); }
+  for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(process.endWhiteTicks == i); }
   adcOk = false; tick(); assert(process.endWhiteTicks == 0U && !stopped);
   adcOk = true;
-  for (int i=0; i<4; ++i) { tick(); assert(process.phase == RUN_TO_END); }
+  for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(process.phase == RUN_TO_END); }
   tick(); assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
-  setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
-  for (int i=0; i<4; ++i) tick();
-  now += 20; controlTicks += 2; task_and_flush();
-  assert(process.endWhiteTicks == 1U && !stopped && process.phase == RUN_TO_END);
-  for (int i=0; i<3; ++i) { tick(); assert(process.phase == RUN_TO_END); }
-  tick(); assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
+  if (END_WHITE_CONFIRM_TICKS > 1U) /* A single-sample stop has no streak to break. */
+  {
+    setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
+    for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) tick();
+    now += 20; controlTicks += 2; task_and_flush();
+    assert(process.endWhiteTicks == 1U && !stopped && process.phase == RUN_TO_END);
+    for (unsigned i=2; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(process.phase == RUN_TO_END); }
+    tick(); assert(process.phase == RUN_TO_END && process.whitePaused && stopped);
+  }
   setup(); tick(); seed_estimator(); now+=100; task_and_flush();
   assert(!stopped && stopCalls == 0U); cleared();
   tick(); assert(!stopped);
@@ -806,7 +812,7 @@ static void failures(void)
   /* End-of-line white still takes priority when RPM is invalid. */
   setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
   measuredRight = NAN;
-  for (int i=0; i<4; ++i) { tick(); assert(!stopped); }
+  for (unsigned i=1; i<END_WHITE_CONFIRM_TICKS; ++i) { tick(); assert(!stopped); }
   tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused && stopCalls == 1U);
 
   /* ADC errors break branch confirmation but do not interrupt the motor command. */
@@ -914,7 +920,7 @@ static void automatic_resume(void)
       process.phase = phases[i];
       seed_estimator();
       pattern(0,0,0,0,0);
-      for (int j=0; j<4; ++j) { tick(); assert(!stopped); }
+      for (unsigned j=1; j<END_WHITE_CONFIRM_TICKS; ++j) { tick(); assert(!stopped); }
       tick();
       assert(stopped && process.whitePaused && process.phase == phases[i]);
       assert(stopCalls == 1U && process.cargoColor == color);
