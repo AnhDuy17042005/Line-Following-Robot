@@ -1,4 +1,4 @@
-"""Kiểm thử ghi toàn bộ UART, hai chuỗi dữ liệu CSV và hai đồ thị."""
+"""Test full UART recording, two CSV data series, and two plots."""
 import io
 import math
 import os
@@ -98,6 +98,21 @@ class TelemetryTests(unittest.TestCase):
                      'ms ||| T1 T2 T3 T4 T5 ||| STATE e2(mm) ||| R G B Clear Color OK'):
             self.assertIsNone(parse_sample(text))
 
+    def test_color_timeout_is_recorded_without_resuming_mission(self):
+        recorder = self.recorder()
+        recorder.feed(rpm_table(1000, '---', 'READ_COLOR', left=0, right=0))
+        message = 'COLOR TIMEOUT 20S; MOVE ROBOT TO START; POWER CYCLE CONTROL TO RESTART'
+        recorder.feed(message)
+        recorder.feed(rpm_table(21000, '---', 'COLOR_TMO', left=0, right=0))
+        self.assertFalse(recorder.done)
+        recorder.close()
+        rows = read_csv(recorder.directory / 'data.csv')
+        self.assertEqual(rows[1]['record_type'], 'text')
+        self.assertEqual(rows[1]['uart_line'], message)
+        self.assertEqual(rows[2]['record_type'], 'sample')
+        self.assertEqual(rows[2]['state'], 'COLOR_TMO')
+        self.assertEqual((rows[2]['left_rpm'], rows[2]['right_rpm']), ('0', '0'))
+
     def test_readable_table_records_errors_without_inventing_rpm(self):
         recorder = self.recorder()
         with redirect_stdout(io.StringIO()) as output:
@@ -153,7 +168,7 @@ class TelemetryTests(unittest.TestCase):
         recorder = self.recorder()
         recorder.feed(estimator_table(1000, '-14.9'))
         recorder.feed(estimator_table(1100, '---', '---', '---', state='WHITE_PAUSE'))
-        recorder.feed(rpm_table(1200))  # Firmware cũ không có estimator.
+        recorder.feed(rpm_table(1200))  # Older firmware without estimator telemetry.
         recorder.close()
         errors = read_csv(recorder.directory / 'e2_1.csv')
         self.assertEqual([r['e3_rad'] for r in errors], ['0.125', '', ''])
@@ -170,13 +185,13 @@ class TelemetryTests(unittest.TestCase):
         lines = [
             'ROBOT INIT',
             'ms ||| T1 T2 T3 T4 T5 ||| STATE e2(mm) e3(rad) omega_R(rad/s)',
-            row, row,  # Giữ cả dòng trùng trong bản ghi đầy đủ.
+            row, row,  # Preserve duplicate lines in the complete record.
             '  FORK SELECT BLUE, "RIGHT"  ',
             'WARN ADC READ FAIL; RETRY',
             missing,
             '1200 ||| damaged frame',
             '',
-            'ROBOT INIT',  # Giữ cả mốc kết thúc phiên khi MCU reset.
+            'ROBOT INIT',  # Preserve the session-end marker when the MCU resets.
         ]
         with redirect_stdout(io.StringIO()) as output:
             for line in lines:
@@ -240,7 +255,7 @@ class TelemetryTests(unittest.TestCase):
         recorder.feed(frame(4200, -10, phase=3))
         recorder.feed('STATE STOP_END')
         recorder.feed('ROBOT INIT MOTOR DIR CHECK 1')
-        recorder.feed(frame(100))  # Tiến trình này không được ghi thêm một lần chạy thứ hai.
+        recorder.feed(frame(100))  # This process must not record a second run.
         recorder.close()
         errors = read_csv(recorder.directory / 'e2_1.csv')
         wheels = read_csv(recorder.directory / 'wheel_speeds_1.csv')
@@ -264,7 +279,7 @@ class TelemetryTests(unittest.TestCase):
         recorder.feed(frame(50))
         recorder.feed(frame(50))
         recorder.feed(frame(150))
-        recorder.feed(frame(20))  # Reset kết thúc tập dữ liệu của tiến trình.
+        recorder.feed(frame(20))  # Reset ends this process's dataset.
         recorder.feed(frame(120))
         recorder.close()
         rows = read_csv(recorder.directory / 'e2_1.csv')
@@ -333,7 +348,7 @@ class TelemetryTests(unittest.TestCase):
             (rpm_table(1000) + '\nSTATE STOP_LOAD\n' +
              rpm_table(1100, '---', 'STOP_LOAD', left=5, right=4) + '\n1200 |||').encode(),
             serial.SerialException('device disconnected'),
-            b'',  # Timeout UART thông thường không được kết thúc phiên ghi.
+            b'',  # An ordinary UART read timeout must not end recording.
             ('garbled fragment\nSTATE READ_COLOR\n' +
              rpm_table(4100, '---', 'READ_COLOR', left=0, right=0) +
              '\nSTATE RUN_TO_FORK\n' + rpm_table(4200, state='RUN_TO_FORK') + '\nROBOT INIT\n').encode(),
@@ -373,7 +388,7 @@ class TelemetryTests(unittest.TestCase):
                 figure = plt.gcf()
                 self.assertEqual(len(figure.axes), 1)
                 axes = figure.axes[0]
-                self.assertEqual(axes.get_ylabel(), 'Vận tốc (rpm)')
+                self.assertEqual(axes.get_ylabel(), 'Speed (rpm)')
                 self.assertEqual(len(axes.lines), 2)
                 self.assertEqual(list(axes.lines[0].get_ydata()), [60, 65])
                 self.assertEqual(list(axes.lines[1].get_ydata()), [75, 70])

@@ -126,14 +126,20 @@ int main(void)
   expect_single_byte_trace();
   assert(ColorSensor_Detect(&output) == COLOR_SENSOR_BLUE);
 
-  /* Mẫu xanh yếu thực tế: B/G dao động 1–2% nhưng B/R cách xa rõ ràng. */
+  /* Measured weak blue samples: B/G varies by 1-2%, while B/R remains clearly separated. */
   const ColorSensorSample weakBlue[] = {
     {.clear=305, .red=66, .green=117, .blue=123},
     {.clear=306, .red=66, .green=118, .blue=123},
     {.clear=308, .red=67, .green=118, .blue=125},
     {.clear=279, .red=61, .green=107, .blue=112},
     {.clear=243, .red=53, .green=93, .blue=98},
-    {.clear=232, .red=50, .green=88, .blue=93}
+    {.clear=232, .red=50, .green=88, .blue=93},
+    {.clear=148, .red=30, .green=54, .blue=62},
+    {.clear=149, .red=30, .green=55, .blue=63},
+    {.clear=144, .red=29, .green=53, .blue=61},
+    {.clear=147, .red=30, .green=54, .blue=62},
+    {.clear=142, .red=29, .green=52, .blue=60},
+    {.clear=120, .red=24, .green=44, .blue=51}
   };
   for (unsigned index = 0U; index < sizeof(weakBlue)/sizeof(weakBlue[0]); ++index)
     assert(ColorSensor_Detect(&weakBlue[index]) == COLOR_SENSOR_BLUE);
@@ -141,8 +147,12 @@ int main(void)
   assert(ColorSensor_Detect(&background) == COLOR_SENSOR_NONE);
   const ColorSensorSample dimBackground = {.clear=272, .red=69, .green=108, .blue=95};
   assert(ColorSensor_Detect(&dimBackground) == COLOR_SENSOR_NONE);
-  const ColorSensorSample tooDark = {.clear=199, .red=43, .green=77, .blue=82};
+  const ColorSensorSample tooDark = {.clear=119, .red=24, .green=44, .blue=51};
   assert(ColorSensor_Detect(&tooDark) == COLOR_SENSOR_NONE);
+  const ColorSensorSample darkBackground = {.clear=148, .red=39, .green=58, .blue=52};
+  assert(ColorSensor_Detect(&darkBackground) == COLOR_SENSOR_NONE);
+  const ColorSensorSample noLight = {0};
+  assert(ColorSensor_Detect(&noLight) == COLOR_SENSOR_NONE);
 
   /* Preserve genuine high bytes, including equal bytes and full 16-bit values. */
   const ColorSensorSample large = {.clear=40000, .red=0x1234, .green=0xABCD, .blue=0x9797};

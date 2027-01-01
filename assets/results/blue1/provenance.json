@@ -1,0 +1,22 @@
+{
+  "source_file": "Runs/blue1/data.csv",
+  "source_sha256": "6b784942dbcfad60ae65b80b7cb34bb308c03cbdaf1cdd40f91ef7088be2b84b",
+  "nominal_speed_mps": 0.35,
+  "measurement_source": "Original uart_line text",
+  "time_origin_mcu_ms": 380,
+  "processing": "Recover explicit fields only; no amplitude changes, interpolation, or time warping.",
+  "missing_fields": "Empty; plot lines break at missing values or gaps longer than 250 ms.",
+  "capture_metrics": {
+    "color": "BLUE",
+    "trial": 1,
+    "end_of_line_s": 21.98,
+    "delta_rpm": -37.5,
+    "last_timestamped_e2_mm": -1.1,
+    "timestamped_mae_mm": 3.47311320754717,
+    "valid_e2_samples": 212,
+    "partial_frames": 1,
+    "embedded_complete_frames": 2,
+    "gaps_over_250_ms": 2,
+    "branch_captured": true
+  }
+}

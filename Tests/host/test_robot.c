@@ -1,6 +1,6 @@
-/* Include phần điều phối thực tế để kiểm tra các ranh giới FSM mà không thêm
-   test hook vào firmware. Chỉ stub I/O phần cứng; phép tính line và điều khiển
-   dùng code thực tế. Ghi nhận input của PI trong khi vẫn chạy nguyên code PI. */
+/* Include the actual orchestration to test FSM boundaries without adding
+   test hooks to firmware. Stub only hardware I/O; use actual line/control
+   calculations. Record PI inputs while still executing the actual PI implementation. */
 #include <assert.h>
 #include <float.h>
 #include <stdlib.h>
@@ -24,6 +24,8 @@ static unsigned piCalls, piResets, motorCalls, txLength, txCount;
 static unsigned stopCalls, colorReads;
 static float driveLeft, driveRight, lastPiPeriod;
 static ColorSensorColor sampleColor;
+static ColorSensorSample sampleData;
+static ColorSensorStatus colorReadResult;
 static char tx[256];
 static char lastControlFrame[176];
 static char wireLine[256];
@@ -115,13 +117,13 @@ ColorSensorStatus ColorSensor_Init(uint8_t *id)
   ++colorInitCalls;
   if (delayColorInit)
   {
-    now += 113U; /* Quá trình khởi tạo thực tế chờ 3 + 110 ms. */
+    now += 113U; /* Actual initialization waits 3 + 110 ms. */
     controlTicks += 11U;
   }
   return colorInitResult;
 }
 ColorSensorStatus ColorSensor_Read(ColorSensorSample *s)
-{ ++colorReads; memset(s, 0, sizeof(*s)); return COLOR_SENSOR_OK; }
+{ ++colorReads; *s = sampleData; return colorReadResult; }
 ColorSensorColor ColorSensor_Detect(const ColorSensorSample *s)
 { (void)s; return sampleColor; }
 void SpeedPi_Reset(void) { ++piResets; RealSpeedPi_Reset(); }
@@ -185,6 +187,8 @@ static void setup(void)
   adcOk = true; invalidPi = false;
   delayColorInit = false;
   colorInitResult = COLOR_SENSOR_OK;
+  colorReadResult = COLOR_SENSOR_OK;
+  memset(&sampleData, 0, sizeof(sampleData));
   colorInitCalls = 0U;
   memset(phaseFrames, 0, sizeof(phaseFrames));
   lastControlFrame[0] = '\0';
@@ -220,7 +224,7 @@ static void load_area_telemetry(void)
   assert(strstr(lastControlFrame, "|||     60     60 |||"));
 
   measuredLeft = measuredRight = 0;
-  pattern(0,0,0,1,0); /* Vạch còn thấy khi xe đứng yên, e2 = +15 mm. */
+  pattern(0,0,0,1,0); /* Line remains visible while stationary, e2 = +15 mm. */
   for (int i = 0; i < 15; ++i) tick();
   assert(process.phase == READ_COLOR && stopped);
   assert(phaseFrames[STOP_LOAD] >= 2U);
@@ -251,7 +255,7 @@ static void load_area_telemetry(void)
   tick();
   assert(!stopped && phaseFrames[RUN_TO_FORK] >= 1U);
   unsigned readsAfterColor = colorReads, stopsAfterLoad = stopCalls;
-  /* Sau tải hàng: trắng thì dừng tạm; ADC lỗi không mở dừng; có line tự chạy lại. */
+  /* After loading: white pauses; ADC errors cannot resume; valid line resumes automatically. */
   pattern(0,0,0,0,0);
   for (int i=0; i<100; ++i) tick();
   assert(stopped && process.whitePaused && stopCalls == stopsAfterLoad + 1U);
@@ -338,21 +342,21 @@ static void line_soft_weighting(void)
   float error;
   pattern(0,0,0,0,0);
   for (unsigned i=0U; i<LINE_SENSOR_COUNT; ++i) adc[i]=1400U;
-  assert(!LineError_Calculate(adc,&error)); /* Nhiều mắt yếu không tạo line giả. */
+  assert(!LineError_Calculate(adc,&error)); /* Multiple weak sensors must not create a false line. */
   pattern(0,0,0,0,0);
   adc[2]=1699U;
-  assert(LineError_Calculate(adc,&error)); /* Vạch yếu tập trung ở T3. */
+  assert(LineError_Calculate(adc,&error)); /* Weak line concentrated on T3. */
   near(error,0.0f,1e-7f);
-  adc[2]=1700U; /* Đúng ngưỡng 0.35. */
+  adc[2]=1700U; /* Exactly the 0.35 threshold. */
   assert(LineError_Calculate(adc,&error));
   near(error,0.0f,1e-7f);
 
   adc[2]=3000U;
-  adc[4]=1400U; /* Mắt yếu vẫn đóng góp phần vượt sàn 0.05. */
+  adc[4]=1400U; /* A weak sensor still contributes its signal above the 0.05 floor. */
   assert(LineError_Calculate(adc,&error));
-  /* Repo mẫu cắt phần lẻ tại vị trí nguyên và sau EMA: 272 -> 149 units. */
+  /* The reference repository truncates integer position and EMA: 272 -> 149 units. */
   near(error,149.0f*.000015f,1e-7f);
-  adc[4]=1080U; /* Dưới sàn 0.05 thì không đóng góp vị trí. */
+  adc[4]=1080U; /* Below the 0.05 floor, the sensor does not contribute to position. */
   assert(LineError_Calculate(adc,&error));
   near(error,67.0f*.000015f,1e-7f);
 
@@ -360,7 +364,7 @@ static void line_soft_weighting(void)
   adc[4]=1400U;
   assert(LineError_CalculateRange(adc,3U,4U,&error));
   near(error,(15.0f*.95f+30.0f*.15f)/1.10f*.001f,1e-7f);
-  /* Đổi lại 5 mắt và mất line phải bỏ lịch sử của cặp mắt nhánh. */
+  /* Restoring five sensors or losing line must discard the branch-pair history. */
   pattern(0,0,1,0,0);
   assert(LineError_Calculate(adc,&error));
   near(error,0.0f,1e-7f);
@@ -379,7 +383,7 @@ static void line_sum_precision(void)
   const uint16_t rounded[LINE_SENSOR_COUNT]={1000,1000,3025,1708,1000};
   const uint32_t sums[LINE_SENSOR_COUNT]={36000,36000,3025U*36U,1708U*36U+35U,36000};
   float error;
-  /* Phần lẻ của tổng ADC nâng T4 từ 349 lên 350/1000. */
+  /* The fractional ADC sum raises T4 from 349 to 350/1000. */
   assert(LineError_Calculate(rounded,&error));
   near(error,.003585f,1e-7f);
   LineError_ResetFilter();
@@ -392,10 +396,10 @@ static void weak_line_recovery(void)
   const uint16_t white[LINE_SENSOR_COUNT]={43,74,79,83,85};
   const uint16_t black[LINE_SENSOR_COUNT]={2938,2997,2890,2910,3107};
   const uint16_t weakSamples[][LINE_SENSOR_COUNT]={
-    {109,109,527,95,106}, /* run_3: 0.1 s, T3 yếu */
-    {127,620,80,87,90},   /* run_3: 1.4 s, T2 yếu */
-    {66,106,607,97,108},  /* run_3: 3.6 s, T3 yếu */
-    {61,103,112,799,175}  /* run_3: 4.6 s, T4 yếu */
+    {109,109,527,95,106}, /* run_3: 0.1 s, weak T3. */
+    {127,620,80,87,90},   /* run_3: 1.4 s, weak T2. */
+    {66,106,607,97,108},  /* run_3: 3.6 s, weak T3. */
+    {61,103,112,799,175}  /* run_3: 4.6 s, weak T4. */
   };
   const uint16_t blank[LINE_SENSOR_COUNT]={90,100,110,100,100};
   uint32_t sums[LINE_SENSOR_COUNT];
@@ -432,7 +436,7 @@ static void startup_ramp(void)
   for (int i=0; i<30; ++i) tick();
   near((speed(setLeft) + speed(setRight)) / 2, .35f, 1e-6f);
 
-  /* Dừng trắng giữa lúc tăng tốc: lần bắt line lại khởi hành từ tốc độ thấp. */
+  /* White pause during acceleration: line reacquisition restarts at low speed. */
   setup();
   for (int i=0; i<30; ++i) tick();
   assert((speed(setLeft) + speed(setRight)) / 2 > STARTUP_SPEED_MPS);
@@ -464,7 +468,7 @@ static void startup_offset_acquisition(void)
     memcpy(adc, offsetSamples[sample], sizeof(adc));
     tick();
     assert(process.startupAcquisitionActive);
-    assert(yaw() > 0.0f); /* e3 giật không được đảo hướng lái. */
+    assert(yaw() > 0.0f); /* An e3 spike must not reverse steering direction. */
     near(LineLyapunov_GetE3(), 0.0f, 0.0f);
     if (sample == 0U)
     {
@@ -474,7 +478,7 @@ static void startup_offset_acquisition(void)
   const uint16_t centered[LINE_SENSOR_COUNT] = {26,54,91,34,46};
   memcpy(adc, centered, sizeof(adc));
   measuredLeft = 54.0f;
-  measuredRight = 113.0f; /* e2 vừa về 0 nhưng thân xe còn quay. */
+  measuredRight = 113.0f; /* e2 has just reached zero, but the body is still rotating. */
   for (unsigned tickIndex = 0U; tickIndex < 105U; ++tickIndex) tick();
   assert(process.startupAcquisitionActive);
   measuredLeft = measuredRight = 80.0f;
@@ -500,7 +504,7 @@ static void startup_offset_acquisition(void)
   for (unsigned tickIndex = 0U; tickIndex < 101U; ++tickIndex) tick();
   assert(!process.startupAcquisitionActive && lyap.initialized);
 
-  /* Mẫu chạy bắt đầu gần tâm: trước đây vào Lyapunov ngay và e3 đổi dấu mạnh. */
+  /* Near-center startup sample: previously entered Lyapunov immediately and caused large e3 sign changes. */
   const uint16_t centeredStart[][LINE_SENSOR_COUNT] = {
     {28,40,81,55,35}, {27,56,90,35,38},
     {22,35,63,84,33}, {24,32,83,84,34}
@@ -519,7 +523,7 @@ static void startup_offset_acquisition(void)
 }
 static void load_marker(void)
 {
-  /* Không giảm tốc hoặc dừng theo các mốc quãng đường cũ. */
+  /* Do not slow or stop at the old distance checkpoints. */
   setup();
   for (int i=0; i<101; ++i) tick();
   const float distances[] = {1900.0f, 2100.0f, 5000.0f};
@@ -529,7 +533,7 @@ static void load_marker(void)
     assert(process.phase == RUN_TO_LOAD && !stopped);
     near((speed(setLeft) + speed(setRight)) / 2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
   }
-  /* Thiếu bất kỳ mắt nào trong S2/S3/S4 đều chưa phải vạch tải hàng. */
+  /* Missing any of S2/S3/S4 means this is not yet a loading marker. */
   for (unsigned missing = 1; missing <= 3; ++missing)
   {
     setup(); tick();
@@ -540,7 +544,7 @@ static void load_marker(void)
   for (unsigned outsideBlack = 0; outsideBlack <= 1; ++outsideBlack)
   {
     setup(); tick();
-    distance = 25; /* Bắt vạch ngay cả khi chưa đến mốc encoder cũ. */
+    distance = 25; /* Detect the marker even before the old encoder checkpoint. */
     pattern(outsideBlack,1,1,1,outsideBlack);
     seed_estimator(); confirm_load();
     assert(process.phase == STOP_LOAD && stopped);
@@ -548,7 +552,7 @@ static void load_marker(void)
     pattern(0,0,1,0,0); tick();
     assert(process.phase == STOP_LOAD && stopped);
   }
-  /* Ngưỡng đen dùng tín hiệu sau calibration, bao gồm đúng biên 0.50. */
+  /* The black threshold uses calibrated signals, including the exact 0.50 boundary. */
   setup(); tick(); pattern(0,1,1,1,0); adc[2] = 1999;
   tick(); assert(process.phase == RUN_TO_LOAD && !stopped);
   adc[2] = 2000; confirm_load(); assert(process.phase == STOP_LOAD && stopped);
@@ -556,7 +560,7 @@ static void load_marker(void)
 static void load_marker_noise(void)
 {
   setup(); tick();
-  /* Line hẹp và xung đen 1–2 mẫu không được đưa xe vào READ_COLOR. */
+  /* A narrow line or 1-2 black samples must not enter READ_COLOR. */
   for (unsigned count=1; count<LOAD_BLACK_CONFIRM_TICKS; ++count)
   {
     pattern(0,1,1,1,0);
@@ -565,7 +569,7 @@ static void load_marker_noise(void)
     pattern(0,0,1,0,0); tick();
     assert(process.loadBlackTicks == 0U);
   }
-  /* Mẫu ADC lỗi/trễ tick phải ngắt chuỗi, không đếm nối hai đợt đen. */
+  /* ADC errors/late ticks break the streak; never join two separated black sequences. */
   pattern(0,1,1,1,0); tick(); tick();
   adcOk=false; tick(); adcOk=true;
   tick(); assert(process.loadBlackTicks == 1U && !stopped);
@@ -593,7 +597,7 @@ static void mission(ColorSensorColor color)
   distance = 2000;
   pattern(0,0,1,1,0); LineLyapunov_Reset(); tick();
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
-  /* Bước lệch đầu tiên sau đoạn thẳng được EMA giữ 55% biên độ. */
+  /* The first offset step after straight tracking retains 55% amplitude through EMA. */
   near(yaw(), expectedWn*expectedWn/ROBOT_CRUISE_SPEED_MPS*
               (.55f*.0075f), 1e-6f);
   seed_estimator(); pattern(0,1,1,1,0); confirm_load();
@@ -604,7 +608,7 @@ static void mission(ColorSensorColor color)
   sampleColor = color;
   for (int i=0; i<10; ++i) { now += 120; task_and_flush(); }
   assert(process.phase == RUN_TO_FORK && process.cargoColor == color); cleared();
-  measuredLeft = measuredRight = 60; tick(); /* Vạch tải hàng không gây dừng lần hai. */
+  measuredLeft = measuredRight = 60; tick(); /* The loading marker must not stop the robot a second time. */
   assert(process.phase == RUN_TO_FORK && !stopped);
   pattern(0,0,1,0,0); measuredLeft = measuredRight = 60; tick();
   assert(!stopped);
@@ -632,7 +636,7 @@ static void mission(ColorSensorColor color)
   near(yaw(), fminf(FORK_MAX_YAW_RAD_S, fmaxf(-FORK_MAX_YAW_RAD_S, expectedYaw)), 1e-6f);
   near((speed(setLeft)+speed(setRight))/2, ROBOT_CRUISE_SPEED_MPS, 1e-6f);
 
-  /* Cặp sensor bên -> sensor giữa tổng hợp -> cặp sensor bên: không dùng chéo lịch sử reference. */
+  /* Side pair -> synthetic center sample -> side pair: never mix reference histories. */
   if (FORK_ACQUIRED_TICKS > 1U)
   {
     seed_estimator(); pattern(0,0,1,0,0); tick();
@@ -644,11 +648,11 @@ static void mission(ColorSensorColor color)
     near(LineLyapunov_GetOmegaRefRaw(), 0, 0);
     near(LineLyapunov_GetOmegaRef(), initialOmegaRef, 1e-6f);
   }
-  /* Nhánh đối diện đã trắng nhưng chỉ T1/T5 còn thấy line thì vẫn quá sớm để handoff. */
+  /* The opposite side is white, but line only on T1/T5 is too early for handoff. */
   if (color == COLOR_SENSOR_RED) pattern(0,0,0,0,1);
   else pattern(1,0,0,0,0);
   for (int i=0; i<8; ++i) { tick(); assert(process.phase == FORK); }
-  /* T3 xác nhận handoff khi đủ chuỗi mẫu hợp lệ theo cấu hình. */
+  /* T3 confirms handoff after the configured streak of valid samples. */
   pattern(0,0,1,0,0);
   for (unsigned i=1; i<FORK_ACQUIRED_TICKS; ++i) { tick(); assert(process.phase == FORK); }
   seed_estimator(); tick();
@@ -662,7 +666,7 @@ static void mission(ColorSensorColor color)
   assert(piResets == resets);
   for (int i=0; i<80; ++i) { tick(); assert(process.phase == RUN_TO_END); }
   near(LineLyapunov_GetOmegaRefRaw(), 0, 1e-6f);
-  /* Curvature đo được trên line thẳng thay thế dần giá trị khởi tạo của nhánh rẽ. */
+  /* Measured straight-line curvature gradually replaces the initial turning reference. */
   assert(LineLyapunov_HasOmegaRefEstimate());
   float residual = LineLyapunov_GetOmegaRef();
   assert(residual * initialOmegaRef > 0 && fabsf(residual) < fabsf(initialOmegaRef));
@@ -700,19 +704,19 @@ static void mission(ColorSensorColor color)
 }
 static void end_white_confirmation(void)
 {
-  /* Nhận kết thúc ở mọi quãng đường sau nhánh; bất kỳ mắt nào hết trắng đều reset. */
+  /* Detect the end at any distance after the branch; any nonwhite sensor resets the streak. */
   for (unsigned sensor = 0; sensor < LINE_SENSOR_COUNT; ++sensor)
   {
     setup(); tick(); Robot_EnterPhase(RUN_TO_END); distance = 0;
     pattern(0,0,0,0,0);
     for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
-    adc[sensor] = 1401; /* Tín hiệu 0.2005, vừa vượt ngưỡng trắng. */
+    adc[sensor] = 1401; /* Signal 0.2005, just above the white threshold. */
     tick(); assert(process.endWhiteTicks == 0U && process.phase == RUN_TO_END);
-    for (unsigned i=0; i<LINE_SENSOR_COUNT; ++i) adc[i] = 1400; /* Đúng biên 0.20. */
+    for (unsigned i=0; i<LINE_SENSOR_COUNT; ++i) adc[i] = 1400; /* Exactly the 0.20 boundary. */
     for (int i=0; i<4; ++i) { tick(); assert(!stopped && process.phase == RUN_TO_END); }
     tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused);
   }
-  /* Thiếu line nhưng có một mắt chưa trắng: giữ PWM, không kết thúc nhiệm vụ. */
+  /* No line but one sensor is not white: retain PWM, do not finish the mission. */
   setup(); tick(); Robot_EnterPhase(RUN_TO_END); distance = 5000;
   uint16_t white[] = {1000,1000,1000,1000,1000};
   uint16_t black[] = {1020,1020,1020,1020,1020};
@@ -724,7 +728,7 @@ static void end_white_confirmation(void)
 }
 static void failures(void)
 {
-  /* Chưa thấy line lần đầu: chỉ chờ, không phát PWM. */
+  /* No first line yet: wait without producing PWM. */
   setup(); pattern(0,0,0,0,0);
   for (int i=0; i<100; ++i) tick();
   assert(stopped && !process.distanceStarted && stopCalls == 0U && motorCalls == 0U);
@@ -774,7 +778,7 @@ static void failures(void)
   assert(!stopped && stopCalls == 0U); cleared();
   tick(); assert(!stopped);
 
-  /* Không còn watchdog dừng vì encoder không tiến trong 500 ms. */
+  /* There is no longer a watchdog stop for no encoder progress within 500 ms. */
   setup(); tick(); measuredLeft = measuredRight = 0;
   for (int i=0; i<100; ++i)
   {
@@ -799,13 +803,13 @@ static void failures(void)
     if (i == 1) assert(!stopped && stopCalls == 0U);
   }
 
-  /* Điều kiện trắng cuối đường vẫn có ưu tiên khi RPM không hợp lệ. */
+  /* End-of-line white still takes priority when RPM is invalid. */
   setup(); tick(); Robot_EnterPhase(RUN_TO_END); pattern(0,0,0,0,0);
   measuredRight = NAN;
   for (int i=0; i<4; ++i) { tick(); assert(!stopped); }
   tick(); assert(stopped && process.phase == RUN_TO_END && process.whitePaused && stopCalls == 1U);
 
-  /* Lỗi ADC ngắt chuỗi xác nhận nhánh, nhưng không ngắt lệnh motor. */
+  /* ADC errors break branch confirmation but do not interrupt the motor command. */
   setup(); tick(); process.cargoColor = COLOR_SENSOR_RED;
   ForkNavigation_Begin(); Robot_EnterPhase(FORK);
   pattern(0,0,0,1,0); tick(); /* Remember the selected side first. */
@@ -918,7 +922,7 @@ static void automatic_resume(void)
       unsigned drives = motorCalls;
       for (int j=0; j<100; ++j) tick();
       assert(stopped && motorCalls == drives && stopCalls == 1U);
-      /* ADC lỗi hoặc RPM không hợp lệ không được tự mở dừng trắng. */
+      /* ADC errors or invalid RPM must not release the white pause automatically. */
       pattern(0,0,1,0,0); adcOk=false; tick(); adcOk=true;
       assert(stopped && process.whitePaused);
       measuredRight=NAN; tick(); assert(stopped && process.whitePaused);
@@ -927,9 +931,9 @@ static void automatic_resume(void)
       assert(process.cargoColor == color && colorReads == 0U);
       assert(process.phase == (phases[i] == FORK ? RUN_TO_END : phases[i]));
       near(LineLyapunov_GetOmegaRef(), 0, 0);
-      near(yaw(), 0, 1e-6f); /* Không mang curvature/offset nhánh qua lần đặt lại. */
+      near(yaw(), 0, 1e-6f); /* Do not carry branch curvature/offset across repositioning. */
       tick(); assert(motorCalls == drives+2U);
-      /* Có thể dừng/chạy lại nhiều lần, không cần UART hoặc reset MCU. */
+      /* Allow repeated stop/resume without UART commands or MCU reset. */
       pattern(0,0,0,0,0);
       for (int j=0; j<5; ++j) tick();
       assert(stopped && process.whitePaused && stopCalls == 2U);
@@ -937,7 +941,7 @@ static void automatic_resume(void)
       assert(!stopped && !process.whitePaused && motorCalls == drives+3U);
     }
   }
-  /* Trắng rồi đặt lại ngay vạch tải hàng vẫn phải thực hiện đọc màu. */
+  /* Repositioning from white directly onto the loading marker must still trigger color reading. */
   setup(); tick(); pattern(0,0,0,0,0);
   for (int j=0; j<5; ++j) tick();
   pattern(0,1,1,1,0); confirm_load();

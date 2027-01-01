@@ -4,7 +4,7 @@
 #include "main.h"
 #define GPIO_PIN_RESET 0
 
-/* Chỉ mô phỏng phần HAL cần để chạy các nhánh reset của calibration. */
+/* Simulate only the HAL functionality needed for calibration reset paths. */
 typedef struct { uint32_t CSR; } MockRcc;
 static MockRcc mockRcc;
 #define RCC (&mockRcc)

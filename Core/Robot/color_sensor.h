@@ -33,12 +33,12 @@ typedef enum
   COLOR_SENSOR_INVALID_ARGUMENT
 } ColorSensorStatus;
 
-/* Gọi khi motor đã dừng: quá trình khởi tạo chờ lần tích phân màu
-   đầu tiên hoàn tất. deviceId có thể là NULL. */
+/* Call with motors stopped: initialization waits for the first color
+   integration to finish. deviceId may be NULL. */
 ColorSensorStatus ColorSensor_Init(uint8_t *deviceId);
-/* Đọc từng byte RGBC tại địa chỉ riêng, kiểm tra hai snapshot liên tiếp.
-   NOT_READY nếu chưa có kết quả hoặc snapshot thay đổi giữa hai lượt đọc.
-   I2C blocking, timeout 100 ms/giao dịch; chỉ gọi khi motor robot đã dừng. */
+/* Read RGBC bytes at individual addresses and compare two consecutive snapshots.
+   NOT_READY means no result is available or snapshots changed between the reads.
+   Blocking I2C, 100 ms timeout per transaction; call only with robot motors stopped. */
 ColorSensorStatus ColorSensor_Read(ColorSensorSample *sample);
 ColorSensorColor ColorSensor_Detect(const ColorSensorSample *sample);
 

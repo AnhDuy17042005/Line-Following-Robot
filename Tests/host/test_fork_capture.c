@@ -43,7 +43,7 @@ static void require_centred_line(void)
     else pattern(0,1,1,0,0);
     for (unsigned i=0;i<6U;++i) tick();
     assert(process.phase == RUN_TO_END);
-    /* EMA tiến dần đến vị trí 7.5 mm sau handoff, giữ đúng hướng nhánh. */
+    /* EMA approaches the 7.5 mm position after handoff, preserving branch direction. */
     assert((left ? lyap.refE2 > .004f : lyap.refE2 < -.004f) &&
            fabsf(lyap.refE2) < .0075f);
   }

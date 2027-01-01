@@ -1,0 +1,94 @@
+{
+  "speed_mps": 0.35,
+  "summary_source": "Experimental summary tables supplied by the user",
+  "red": {
+    "trials": [
+      {
+        "trial": 1,
+        "end_of_line_s": 22.09,
+        "delta_rpm": 44.0,
+        "final_e2_mm": -2.5,
+        "whole_run_mae_mm": 4.44
+      },
+      {
+        "trial": 2,
+        "end_of_line_s": 22.08,
+        "delta_rpm": 43.0,
+        "final_e2_mm": -2.1,
+        "whole_run_mae_mm": 5.54
+      },
+      {
+        "trial": 3,
+        "end_of_line_s": 22.19,
+        "delta_rpm": 32.8,
+        "final_e2_mm": -0.6,
+        "whole_run_mae_mm": 4.99
+      },
+      {
+        "trial": 4,
+        "end_of_line_s": 22.3,
+        "delta_rpm": 45.7,
+        "final_e2_mm": 0.0,
+        "whole_run_mae_mm": 4.03
+      },
+      {
+        "trial": 5,
+        "end_of_line_s": 22.0,
+        "delta_rpm": 29.8,
+        "final_e2_mm": -3.8,
+        "whole_run_mae_mm": 4.42
+      }
+    ],
+    "mean": {
+      "end_of_line_s": 22.13,
+      "delta_rpm": 39.0,
+      "final_e2_mm": -1.8,
+      "whole_run_mae_mm": 4.68
+    }
+  },
+  "blue": {
+    "trials": [
+      {
+        "trial": 1,
+        "end_of_line_s": 21.98,
+        "delta_rpm": -37.5,
+        "final_e2_mm": -0.9,
+        "whole_run_mae_mm": 3.44
+      },
+      {
+        "trial": 2,
+        "end_of_line_s": 22.03,
+        "delta_rpm": -27.2,
+        "final_e2_mm": 3.0,
+        "whole_run_mae_mm": 4.97
+      },
+      {
+        "trial": 3,
+        "end_of_line_s": 21.86,
+        "delta_rpm": -36.3,
+        "final_e2_mm": 0.0,
+        "whole_run_mae_mm": 3.24
+      },
+      {
+        "trial": 4,
+        "end_of_line_s": 21.89,
+        "delta_rpm": -37.5,
+        "final_e2_mm": 0.0,
+        "whole_run_mae_mm": 4.28
+      },
+      {
+        "trial": 5,
+        "end_of_line_s": 21.87,
+        "delta_rpm": -35.0,
+        "final_e2_mm": 0.0,
+        "whole_run_mae_mm": 3.47
+      }
+    ],
+    "mean": {
+      "end_of_line_s": 21.93,
+      "delta_rpm": -34.7,
+      "final_e2_mm": 0.42,
+      "whole_run_mae_mm": 3.88
+    }
+  }
+}

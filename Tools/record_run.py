@@ -52,7 +52,7 @@ def parse_table_sample(line):
                                    for value in columns[3]]
         if not (0 <= ms < 2**32) or state not in {
                 'RUN_TO_LOAD', 'STOP_LOAD', 'READ_COLOR', 'RUN_TO_FORK',
-                'FORK', 'RUN_TO_END', 'WAIT_LINE', 'WHITE_PAUSE'}:
+                'FORK', 'RUN_TO_END', 'WAIT_LINE', 'WHITE_PAUSE', 'COLOR_TMO'}:
             return None
         for value in columns[1]:
             if value != '---' and not 0 <= int(value) <= 4095:
@@ -176,8 +176,8 @@ class RunRecorder:
             data.update(zip(('color_r', 'color_g', 'color_b', 'color_clear'), sample.color_rgbc))
             if delta <= 2**31:
                 data['time_s'] = f'{(self.elapsed_ms + delta) / 1000:.3f}'
-        # Lưu mọi dòng trước khi lọc mẫu trùng/lỗi hoặc kết thúc phiên.
-        # Cột uart_line giữ cả header, thông báo nhánh, WARN và dòng chưa parse được.
+        # Save every line before filtering duplicates/errors or ending the session.
+        # uart_line preserves headers, branch messages, WARN, and unparsed lines.
         self.data_writer.writerow(data)
         self.files[2].flush()
         if (line == 'STATE STOP_END' or 'MOTORS STOPPED' in line or

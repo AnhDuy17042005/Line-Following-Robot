@@ -1,0 +1,22 @@
+{
+  "source_file": "Runs/red3/data.csv",
+  "source_sha256": "b3c10dedbf0ce9e1737a1a3d764238546fae85f4adccb02807ed394b200e032e",
+  "nominal_speed_mps": 0.35,
+  "measurement_source": "Original uart_line text",
+  "time_origin_mcu_ms": 380,
+  "processing": "Recover explicit fields only; no amplitude changes, interpolation, or time warping.",
+  "missing_fields": "Empty; plot lines break at missing values or gaps longer than 250 ms.",
+  "capture_metrics": {
+    "color": "RED",
+    "trial": 3,
+    "end_of_line_s": 22.19,
+    "delta_rpm": 32.75,
+    "last_timestamped_e2_mm": -0.6,
+    "timestamped_mae_mm": 4.985135135135135,
+    "valid_e2_samples": 222,
+    "partial_frames": 0,
+    "embedded_complete_frames": 0,
+    "gaps_over_250_ms": 0,
+    "branch_captured": true
+  }
+}

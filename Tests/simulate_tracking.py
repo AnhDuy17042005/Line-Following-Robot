@@ -1,10 +1,10 @@
-"""Kiểm thử hồi quy closed-loop có tính xác định, dùng C controller thực tế.
+"""Deterministic closed-loop regression test using the actual C controller.
 
-Plant đơn giản hóa theo Mục 6.2 này không phải kiểm chứng trên phần cứng: giả định
-line liên tục, nhiễu vị trí +/-0.5 mm, lượng tử hóa 0.5/7.5 mm, đáp ứng bánh xe
-bậc nhất, không trượt và phép đo encoder lượng tử hóa 1320 count/rev. Dừng tại
-biên sensor +/-30 mm; không tích phân giá trị line giả vượt ngoài biên này.
-Dùng --source PATH để so sánh với một phiên bản lyapunov.c khác đã lưu.
+This simplified Section 6.2 plant is not hardware validation. It assumes
+continuous line, +/-0.5 mm position noise, 0.5/7.5 mm quantization, first-order
+wheel response, no slip, and encoder quantization at 1320 counts/rev. Stop at
+the +/-30 mm sensor boundary; never integrate fictitious line beyond it.
+Use --source PATH to compare with another saved version of lyapunov.c.
 """
 import argparse
 import ctypes
@@ -39,7 +39,7 @@ def simulate(lib, speed, curvature, lag, offset, seed, resolution):
         limit = 2 * speed / 0.190
         saturations += abs(command) >= limit
         command = min(limit, max(-limit, command))
-        # Bước mô phỏng plant là 1 ms; sampling time của controller/encoder vẫn là 10 ms.
+        # Plant step is 1 ms; controller/encoder sampling remains 10 ms.
         for _ in range(10):
             alpha = 1 - math.exp(-0.001 / lag) if lag else 1
             left += (speed - 0.095 * command - left) * alpha

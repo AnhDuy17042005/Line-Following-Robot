@@ -10,11 +10,11 @@ typedef enum
   CALIBRATION_FAILED
 } CalibrationStatus;
 
-/* Gọi trước HAL_Init để nguyên nhân reset không bị mất trong quá trình khởi động. */
+/* Call before HAL_Init to preserve the reset cause throughout startup. */
 void Calibration_CaptureBootReason(void);
 uint32_t Calibration_GetBootResetFlags(void);
 
-/* Trả về true khi nạp được calibration đã lưu và hợp lệ với firmware này. */
+/* Return true when saved calibration is loaded and valid for this firmware. */
 bool Calibration_Init(void);
 CalibrationStatus Calibration_Task(void);
 
